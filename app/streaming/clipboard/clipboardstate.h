@@ -24,12 +24,17 @@ namespace Clipboard
             AckResolved,   // an ANNOUNCE_ACK for one of this client's pending generations
             ChannelOpened,
             ChannelClosed,
+            Notice,        // show text on the status overlay for durationMs
+            HideNotice,    // hide the notice with this serial, unless a newer one replaced it
         };
 
         Kind kind;
         qint64 revision = -1;
         bool installed = false;
         bool hadFiles = false;
+        QString text;
+        int durationMs = 0;
+        quint32 serial = 0;
     };
 
     void postToSdl(SdlNotification* notification);
@@ -92,6 +97,7 @@ namespace Clipboard
         }
     };
 
-    // Shows a short notice on the stream's status overlay; callable from any thread
+    // Shows a short notice on the stream's status overlay. Callable from any thread: the notice
+    // is posted to the SDL thread, the only one that touches the overlay.
     void showNotice(const QString& text, int durationMs = 4000);
 }

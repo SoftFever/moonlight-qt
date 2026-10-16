@@ -153,6 +153,10 @@ namespace Clipboard
     // As readUInt(), but a missing field yields defaultValue
     bool readOptionalUInt(const QJsonObject& object, const char* key, qint64 defaultValue, qint64* value);
 
+    // A JSON integer that may be negative (such as an mtime before 1970); a missing field yields
+    // defaultValue
+    bool readOptionalInt(const QJsonObject& object, const char* key, qint64 defaultValue, qint64* value);
+
     bool readString(const QJsonObject& object, const char* key, QString* value);
 
     // A missing field yields defaultValue; a present field of another type is an error

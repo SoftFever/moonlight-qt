@@ -42,10 +42,12 @@ public:
 
     void hostAnnounced();
 
-    void serveGet(quint32 streamId, qint64 revision, const QString& mime, qint64 maxItemSize);
-    void serveLock(quint32 streamId, qint64 revision, qint64 maxTransferSize);
-    void serveFileList(quint32 streamId, const QJsonObject& request);
-    void serveFile(quint32 streamId, const QJsonObject& request);
+    // Host requests carry the channel epoch they arrived under; responses are tagged with it, so
+    // one finishing after a reconnect never lands on the new channel's stream of the same id
+    void serveGet(qint64 epoch, quint32 streamId, qint64 revision, const QString& mime, qint64 maxItemSize);
+    void serveLock(qint64 epoch, quint32 streamId, qint64 revision, qint64 maxTransferSize);
+    void serveFileList(qint64 epoch, quint32 streamId, const QJsonObject& request);
+    void serveFile(qint64 epoch, quint32 streamId, const QJsonObject& request);
     void cancelServe(quint32 streamId);
     void wantData(quint32 streamId);
     void unlock(qint64 lease);
@@ -64,10 +66,15 @@ private:
         qint64 servedBytes = 0;
     };
 
+    // A response being handed to the channel chunk by chunk: a file range (reader) or bytes
+    // already in memory (buffer)
     struct Served
     {
+        qint64 epoch = 0;
         qint64 lease = 0;
         std::shared_ptr<Clipboard::EntryReader> reader;
+        QByteArray buffer;
+        qint64 offset = 0;
     };
 
     struct Pull
@@ -88,7 +95,11 @@ private:
         };
 
         Phase phase = Locking;
+
+        // Installation guards: the files go on the pasteboard only if neither the host's
+        // clipboard (epoch) nor the Mac's (revision) changed while they were downloading
         qint64 hostEpoch = 0;
+        qint64 startRevision = -1;
         qint64 lease = 0;
         qint64 count = 0;
         qint64 totalBytes = 0;
@@ -115,6 +126,8 @@ private:
     void expireLeases();
     void reportServeProgress(qint64 leaseId);
     bool fenceHolds(qint64 revision);
+    void respondError(qint64 epoch, quint32 streamId, const QString& code);
+    void serveBuffer(qint64 epoch, quint32 streamId, const QByteArray& data);
     Token nextToken() { return m_NextToken++; }
     qint64 now() const { return m_Clock.elapsed(); }
 
@@ -127,7 +140,7 @@ private:
 
     // The poll announces only changes it observed itself, starting from the value at channel open
     qint64 m_LastObservedRevision = -1;
-    qint64 m_ChannelEpoch = 0;
+    bool m_Stopped = false;
 
     Token m_NextToken = 1;
     qint64 m_NextLease = 1;

@@ -43,8 +43,9 @@ public:
     // Raw input goes through here first; true means the barrier took the event
     bool filterInput(const SDL_Event& event);
 
-    // An SDL_CODE_CLIPBOARD user event; takes ownership of its payload
-    void handleNotification(void* payload);
+    // Handles an SDL_CODE_CLIPBOARD user event on the SDL thread and takes ownership of its
+    // payload. Notices are shown even when no clipboard session exists (session is null).
+    static void dispatch(ClipboardSession* session, void* payload);
 
     void focusChanged(bool focused);
     void bringHostClipboard();
@@ -53,10 +54,12 @@ public:
     int tick(int maxWaitMs);
 
 private:
+    void handleNotification(void* payload);
+
     bool barrierActive() override;
     qint64 currentRevision() override;
     qint64 syncedRevision() override;
-    bool ensureAnnounced(qint64 revision) override;
+    bool ensureAnnounced(qint64* revision) override;
     void replayEvent(const SDL_Event& event) override;
     void mappedPasteIntercepted() override;
     void pasteDropped(qint64 revision, PasteBarrier::DropReason reason) override;

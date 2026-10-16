@@ -40,10 +40,11 @@ public:
         virtual qint64 currentRevision() = 0;
         virtual qint64 syncedRevision() = 0;
 
-        // Makes sure an ANNOUNCE covering revision is pending. Returns false when the revision
-        // holds nothing that may be announced (concealed or transient content); the paste then
-        // passes unchanged.
-        virtual bool ensureAnnounced(qint64 revision) = 0;
+        // Makes sure an ANNOUNCE covering the clipboard's current revision is pending, and sets
+        // *revision to the revision it covers (the clipboard may have moved on since it was read).
+        // Returns false when that revision holds nothing that may be announced (concealed or
+        // transient content); the paste then passes unchanged.
+        virtual bool ensureAnnounced(qint64* revision) = 0;
 
         // Hands a held event to the input handler
         virtual void replayEvent(const SDL_Event& event) = 0;

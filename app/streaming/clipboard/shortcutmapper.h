@@ -46,6 +46,7 @@ public:
     void reset();
 
     static bool isMappedScancode(SDL_Scancode scancode);
+    static bool isModifierScancode(SDL_Scancode scancode);
 
 private:
     enum class HeldCommand

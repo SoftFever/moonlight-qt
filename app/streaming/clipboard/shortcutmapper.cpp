@@ -35,6 +35,22 @@ bool ShortcutMapper::isMappedScancode(SDL_Scancode scancode)
     }
 }
 
+bool ShortcutMapper::isModifierScancode(SDL_Scancode scancode)
+{
+    switch (scancode) {
+    case SDL_SCANCODE_LSHIFT:
+    case SDL_SCANCODE_RSHIFT:
+    case SDL_SCANCODE_LALT:
+    case SDL_SCANCODE_RALT:
+    case SDL_SCANCODE_LCTRL:
+    case SDL_SCANCODE_RCTRL:
+    case SDL_SCANCODE_CAPSLOCK:
+        return true;
+    default:
+        return false;
+    }
+}
+
 short ShortcutMapper::virtualKeyFor(SDL_Scancode scancode)
 {
     // The letter keys' virtual keys follow their scancodes, as in SdlInputHandler::handleKeyEvent()
@@ -131,8 +147,10 @@ bool ShortcutMapper::handleKeyEvent(const SDL_KeyboardEvent* event, bool systemK
         }
     }
 
-    if (down && m_HeldCommand == HeldCommand::Held) {
-        // Another key while Cmd is held: Cmd is a real modifier for it, so it goes out first
+    if (down && m_HeldCommand == HeldCommand::Held && !isModifierScancode(scancode)) {
+        // Another key while Cmd is held: Cmd is a real modifier for it, so it goes out first.
+        // Other modifiers pressed meanwhile (Cmd, Shift, V) leave it held, so a mapped chord
+        // still never sends Cmd.
         short keyCode = static_cast<short>((m_HeldCommandScancode == SDL_SCANCODE_LGUI ? VK_LWIN : VK_RWIN) | VK_FLAG);
         m_Sink->sendMappedKey(keyCode, true, MODIFIER_META | MODIFIER_EXTENDED);
         m_HeldCommand = HeldCommand::Sent;

@@ -2128,12 +2128,7 @@ void Session::exec()
                 break;
 #ifdef HAVE_CLIPBOARD_SYNC
             case SDL_CODE_CLIPBOARD:
-                if (m_Clipboard != nullptr) {
-                    m_Clipboard->handleNotification(event.user.data1);
-                }
-                else {
-                    delete static_cast<Clipboard::SdlNotification*>(event.user.data1);
-                }
+                ClipboardSession::dispatch(m_Clipboard, event.user.data1);
                 break;
 #endif
             default:

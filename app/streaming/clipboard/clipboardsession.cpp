@@ -31,35 +31,54 @@ void Clipboard::postToSdl(SdlNotification* notification)
     }
 }
 
-static SDL_mutex* s_NoticeLock = SDL_CreateMutex();
-static Uint32 s_NoticeSerial;
-
-static Uint32 hideNotice(Uint32, void* param)
-{
-    Uint32 serial = static_cast<Uint32>(reinterpret_cast<uintptr_t>(param));
-
-    SDL_LockMutex(s_NoticeLock);
-    Session* session = Session::get();
-    if (serial == s_NoticeSerial && session != nullptr) {
-        session->getOverlayManager().setOverlayState(Overlay::OverlayStatusUpdate, false);
-    }
-    SDL_UnlockMutex(s_NoticeLock);
-    return 0;
-}
-
 void Clipboard::showNotice(const QString& text, int durationMs)
 {
     qInfo() << "Clipboard notice:" << text;
 
-    SDL_LockMutex(s_NoticeLock);
-    Session* session = Session::get();
-    if (session != nullptr) {
-        Uint32 serial = ++s_NoticeSerial;
-        session->getOverlayManager().updateOverlayText(Overlay::OverlayStatusUpdate, text.toUtf8().constData());
-        session->getOverlayManager().setOverlayState(Overlay::OverlayStatusUpdate, true);
-        SDL_AddTimer(durationMs, hideNotice, reinterpret_cast<void*>(static_cast<uintptr_t>(serial)));
+    SdlNotification* notification = new SdlNotification { SdlNotification::Notice };
+    notification->text = text;
+    notification->durationMs = durationMs;
+    postToSdl(notification);
+}
+
+// The latest notice shown; only the SDL thread touches it
+static quint32 s_NoticeSerial;
+
+static Uint32 postHideNotice(Uint32, void* param)
+{
+    // SDL's timer thread: hand the hide back to the SDL thread
+    SdlNotification* notification = new SdlNotification { SdlNotification::HideNotice };
+    notification->serial = static_cast<quint32>(reinterpret_cast<uintptr_t>(param));
+    postToSdl(notification);
+    return 0;
+}
+
+void ClipboardSession::dispatch(ClipboardSession* session, void* payload)
+{
+    std::unique_ptr<SdlNotification> notification(static_cast<SdlNotification*>(payload));
+    Session* stream = Session::get();
+
+    switch (notification->kind) {
+    case SdlNotification::Notice:
+        if (stream != nullptr) {
+            quint32 serial = ++s_NoticeSerial;
+            stream->getOverlayManager().updateOverlayText(Overlay::OverlayStatusUpdate,
+                                                          notification->text.toUtf8().constData());
+            stream->getOverlayManager().setOverlayState(Overlay::OverlayStatusUpdate, true);
+            SDL_AddTimer(notification->durationMs, postHideNotice, reinterpret_cast<void*>(static_cast<uintptr_t>(serial)));
+        }
+        break;
+    case SdlNotification::HideNotice:
+        if (stream != nullptr && notification->serial == s_NoticeSerial) {
+            stream->getOverlayManager().setOverlayState(Overlay::OverlayStatusUpdate, false);
+        }
+        break;
+    default:
+        if (session != nullptr) {
+            session->handleNotification(notification.release());
+        }
+        break;
     }
-    SDL_UnlockMutex(s_NoticeLock);
 }
 
 // Download roots are named <pid>-<random>; a live process's roots are never touched
@@ -169,6 +188,10 @@ void ClipboardSession::handleNotification(void* payload)
         m_Barrier.channelClosed();
         m_FileDropRevisions.clear();
         break;
+    case SdlNotification::Notice:
+    case SdlNotification::HideNotice:
+        // Handled by dispatch()
+        break;
     }
 }
 
@@ -226,17 +249,20 @@ qint64 ClipboardSession::syncedRevision()
     return m_State->syncedRevision;
 }
 
-bool ClipboardSession::ensureAnnounced(qint64 revision)
+bool ClipboardSession::ensureAnnounced(qint64* revision)
 {
-    // Reading the types is quick and never raises the paste-privacy alert
+    // Reading the types is quick and never raises the paste-privacy alert. The formats belong to
+    // the revision read with them, which the paste then waits for.
     Pasteboard::Snapshot snapshot = Pasteboard::inspect();
     if (snapshot.sensitive) {
         return false;
     }
 
+    *revision = snapshot.changeCount;
+    qint64 announced = snapshot.changeCount;
     QStringList formats = snapshot.formats;
-    QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, revision, formats] {
-        channel->announce(revision, formats);
+    QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, announced, formats] {
+        channel->announce(announced, formats);
     }, Qt::QueuedConnection);
     return true;
 }
@@ -277,6 +303,7 @@ void ClipboardSession::pasteDropped(qint64 revision, PasteBarrier::DropReason re
         showNotice("Paste not sent: the host could not take the clipboard");
         break;
     case PasteBarrier::DropReason::FocusLost:
+        showNotice("Paste not sent: the stream window lost focus");
         break;
     case PasteBarrier::DropReason::ChannelClosed:
         if (!m_State->stopping) {

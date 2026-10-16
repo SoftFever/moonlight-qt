@@ -68,7 +68,8 @@ bool PasteBarrier::filter(const SDL_Event& event, qint64 nowMs)
     }
 
     qint64 revision = m_Host->currentRevision();
-    if (revision == m_Host->syncedRevision() || !m_Host->ensureAnnounced(revision)) {
+    if (revision == m_Host->syncedRevision() || !m_Host->ensureAnnounced(&revision) ||
+            revision == m_Host->syncedRevision()) {
         return false;
     }
 

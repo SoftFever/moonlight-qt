@@ -4,6 +4,7 @@
 #include <QFile>
 #include <QRandomGenerator>
 #include <QSet>
+#include <QtDebug>
 
 #include <dirent.h>
 #include <errno.h>
@@ -107,6 +108,7 @@ struct WalkState
     qint64 maxTransferSize;
     LocalManifest* manifest;
     QString error;
+    int skipped = 0;
 };
 
 bool addEntry(WalkState& state, const QString& absolutePath, const QString& relativePath, int depth)
@@ -124,8 +126,13 @@ bool addEntry(WalkState& state, const QString& absolutePath, const QString& rela
         return false;
     }
 
-    // Links are never followed and special files have no content to send
-    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
+    // Links are never followed and special files have no content to send. Names a receiver
+    // must refuse (a ':', a trailing dot, a segment over 255 bytes, ...) are left out too, as
+    // the host does for its own files, so one such name does not fail the whole copy.
+    QString name = relativePath.mid(relativePath.lastIndexOf('/') + 1);
+    if ((!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) ||
+            !isValidReceivedPath(name.normalized(QString::NormalizationForm_C))) {
+        state.skipped++;
         return true;
     }
 
@@ -209,6 +216,10 @@ bool buildManifest(const QStringList& roots, qint64 maxTransferSize, LocalManife
             *errorCode = state.error;
             return false;
         }
+    }
+
+    if (state.skipped > 0) {
+        qInfo() << "Clipboard: left" << state.skipped << "links, special files or unshareable names out of a file copy";
     }
 
     qint64 manifestBytes = 0;

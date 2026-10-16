@@ -138,7 +138,16 @@ struct FakeBarrierHost : PasteBarrier::Host
     bool barrierActive() override { return active; }
     qint64 currentRevision() override { return current; }
     qint64 syncedRevision() override { return synced; }
-    bool ensureAnnounced(qint64 r) override { announced.append(r); return announceable; }
+    // When set, the clipboard moved on before the announcement read its formats
+    qint64 movedTo = -1;
+    bool ensureAnnounced(qint64* r) override
+    {
+        if (movedTo >= 0) {
+            *r = movedTo;
+        }
+        announced.append(*r);
+        return announceable;
+    }
     void replayEvent(const SDL_Event& e) override { replayed.append(e); if (onReplay) onReplay(e); }
     void mappedPasteIntercepted() override { mappedIntercepts++; if (onMappedIntercept) onMappedIntercept(); }
     void pasteDropped(qint64 r, PasteBarrier::DropReason reason) override { drops.append({ r, reason }); }
@@ -259,6 +268,12 @@ private slots:
         ManifestEntry parsed;
         QVERIFY(parseManifestEntry(line.trimmed(), &parsed));
         QCOMPARE(parsed.index, 3);
+
+        // Files from before 1970 have negative mtimes
+        ManifestEntry old;
+        QVERIFY(parseManifestEntry("{\"index\":0,\"path\":\"x\",\"size\":1,\"mtime\":-86400,\"dir\":false}", &old));
+        QCOMPARE(old.mtime, -86400);
+        QVERIFY(!parseManifestEntry("{\"index\":0,\"path\":\"x\",\"size\":1,\"mtime\":1.5}", &old));
         QCOMPARE(parsed.path, entry.path);
         QCOMPARE(parsed.size, 12);
         QVERIFY(!parsed.dir);
@@ -704,6 +719,19 @@ private slots:
         QVERIFY(!barrier.isHolding());
     }
 
+    void barrierWaitsForTheRevisionItAnnounced()
+    {
+        FakeBarrierHost host;
+        host.movedTo = 6;
+        PasteBarrier barrier(&host);
+        QVERIFY(barrier.filter(key(true, SDL_SCANCODE_V, KMOD_LCTRL), 0));
+        QCOMPARE(host.announced, QList<qint64> { 6 });
+        barrier.ackResolved(5, true);
+        QVERIFY(barrier.isHolding());
+        barrier.ackResolved(6, true);
+        QVERIFY(!barrier.isHolding());
+    }
+
     void heldInputReplaysOnInstalledAck()
     {
         FakeBarrierHost host;
@@ -873,6 +901,26 @@ private slots:
         QVERIFY(!mapper.handleKeyEvent(&cmdUp.key, true));
     }
 
+    void captureShiftBeforeMappedKeyNeverSendsCommand()
+    {
+        // Cmd, then Shift, then V: the terminal paste must reach the host as Ctrl+Shift+V alone
+        FakeSink sink;
+        ShortcutMapper mapper(&sink);
+        mapper.setEnabled(true);
+        SDL_Event cmd = key(true, SDL_SCANCODE_LGUI, KMOD_LGUI);
+        SDL_Event shift = key(true, SDL_SCANCODE_LSHIFT, KMOD_LGUI | KMOD_LSHIFT);
+        SDL_Event v = key(true, SDL_SCANCODE_V, KMOD_LGUI | KMOD_LSHIFT);
+        SDL_Event cmdUp = key(false, SDL_SCANCODE_LGUI, KMOD_LSHIFT);
+        mapper.handleKeyEvent(&cmd.key, true);
+        QVERIFY(!mapper.handleKeyEvent(&shift.key, true));
+        QVERIFY(mapper.handleKeyEvent(&v.key, true));
+        QVERIFY(mapper.handleKeyEvent(&cmdUp.key, true));
+        for (const SentKey& sent : std::as_const(sink.sent)) {
+            QVERIFY(sent.keyCode != VK_LWIN);
+        }
+        QCOMPARE(sink.sent[1].modifiers, char(MODIFIER_CTRL | MODIFIER_SHIFT));
+    }
+
     void captureChordNeverSendsCommand()
     {
         FakeSink sink;
@@ -1036,6 +1084,13 @@ private slots:
         f2.write("xy");
         f2.close();
         QVERIFY(symlink("/etc/hosts", QFile::encodeName(dir.filePath("top/link")).constData()) == 0);
+        // Legal on macOS, refused by receivers: left out rather than failing the copy
+        QFile colon(dir.filePath("top/a:b.txt"));
+        QVERIFY(colon.open(QIODevice::WriteOnly));
+        colon.close();
+        QFile trailing(dir.filePath("top/trailing."));
+        QVERIFY(trailing.open(QIODevice::WriteOnly));
+        trailing.close();
         QVERIFY(mkfifo(QFile::encodeName(dir.filePath("top/fifo")).constData(), 0600) == 0);
 
         LocalManifest manifest;

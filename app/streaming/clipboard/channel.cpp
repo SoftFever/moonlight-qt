@@ -263,22 +263,7 @@ void ClipboardChannel::engineAnnounce(qint64 generation, const QList<AnnouncedFo
     }
 
     // Pulls of older generations are pointless now
-    QList<Fetch*> stale;
-    for (Fetch* fetch : std::as_const(m_Fetches)) {
-        if (fetch->generation < generation) {
-            stale.append(fetch);
-        }
-    }
-    for (Fetch* fetch : std::as_const(stale)) {
-        for (auto it = fetch->streams.cbegin(); it != fetch->streams.cend(); ++it) {
-            m_Engine->cancelRequest(it.key());
-            m_FetchStreams.remove(it.key());
-        }
-        fetch->streams.clear();
-        fetch->data.clear();
-        fetch->error = Error::StaleGeneration;
-        finishFetch(fetch);
-    }
+    cancelFetchesUpTo(generation - 1, Error::StaleGeneration);
 
     QMetaObject::invokeMethod(m_Worker, [worker = m_Worker] {
         worker->hostAnnounced();
@@ -301,6 +286,11 @@ void ClipboardChannel::engineAnnounceAck(qint64 generation, const QString& statu
         if (installed && (m_State->syncedRevision == k_NothingSynced || it->revision > m_State->syncedRevision)) {
             m_State->syncedRevision = it->revision;
         }
+        if (installed) {
+            // The host now holds this client's content, which supersedes any host announcement
+            // still waiting to be pulled (the host sends no CLEAR to the channel it took from)
+            m_State->hostUnpulled = false;
+        }
         m_State->pending.erase(it);
     }
 
@@ -311,27 +301,55 @@ void ClipboardChannel::engineAnnounceAck(qint64 generation, const QString& statu
 void ClipboardChannel::engineClear(qint64 generation)
 {
     qInfo() << "Clipboard: host cleared generation" << generation;
-    QMutexLocker lock(&m_State->mutex);
-    if (generation < m_State->hostGeneration) {
-        return;
+    {
+        QMutexLocker lock(&m_State->mutex);
+        if (generation < m_State->hostGeneration) {
+            return;
+        }
+
+        // The host no longer holds what this client gave it (emptied, or another client owns it)
+        m_State->syncedRevision = k_NothingSynced;
+        m_State->hostUnpulled = false;
+        m_State->hostFormats.clear();
+        m_State->hostEpoch++;
     }
 
-    // The host no longer holds what this client gave it (emptied, or another client owns it)
-    m_State->syncedRevision = k_NothingSynced;
-    m_State->hostUnpulled = false;
-    m_State->hostFormats.clear();
-    m_State->hostEpoch++;
+    // Pulls of the cleared generation can only fail now
+    cancelFetchesUpTo(generation, Error::StaleGeneration);
+}
+
+void ClipboardChannel::cancelFetchesUpTo(qint64 generation, const QString& code)
+{
+    QList<Fetch*> stale;
+    for (Fetch* fetch : std::as_const(m_Fetches)) {
+        if (fetch->generation <= generation) {
+            stale.append(fetch);
+        }
+    }
+    for (Fetch* fetch : std::as_const(stale)) {
+        for (auto it = fetch->streams.cbegin(); it != fetch->streams.cend(); ++it) {
+            m_Engine->cancelRequest(it.key());
+            m_FetchStreams.remove(it.key());
+        }
+        fetch->streams.clear();
+        fetch->data.clear();
+        fetch->error = code;
+        finishFetch(fetch);
+    }
+    flush();
 }
 
 void ClipboardChannel::engineRequest(quint32 streamId, quint16 type, const QJsonObject& request)
 {
+    qint64 epoch = m_State->channelEpoch;
+
     if (type == MsgGetFileList || type == MsgGetFile) {
-        QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, streamId, type, request] {
+        QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, epoch, streamId, type, request] {
             if (type == MsgGetFileList) {
-                worker->serveFileList(streamId, request);
+                worker->serveFileList(epoch, streamId, request);
             }
             else {
-                worker->serveFile(streamId, request);
+                worker->serveFile(epoch, streamId, request);
             }
         }, Qt::QueuedConnection);
         return;
@@ -372,12 +390,12 @@ void ClipboardChannel::engineRequest(quint32 streamId, quint16 type, const QJson
         maxTransferSize = m_State->maxTransferSize;
     }
 
-    QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, streamId, type, revision, mime, maxItemSize, maxTransferSize] {
+    QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, epoch, streamId, type, revision, mime, maxItemSize, maxTransferSize] {
         if (type == MsgGet) {
-            worker->serveGet(streamId, revision, mime, maxItemSize);
+            worker->serveGet(epoch, streamId, revision, mime, maxItemSize);
         }
         else {
-            worker->serveLock(streamId, revision, maxTransferSize);
+            worker->serveLock(epoch, streamId, revision, maxTransferSize);
         }
     }, Qt::QueuedConnection);
 }
@@ -651,25 +669,25 @@ void ClipboardChannel::consumed(Token token, qint64 bytes)
     }
 }
 
-void ClipboardChannel::respondData(quint32 streamId, const QByteArray& data, bool end)
+void ClipboardChannel::respondData(qint64 epoch, quint32 streamId, const QByteArray& data, bool end)
 {
-    if (m_Engine) {
+    if (m_Engine && epoch == m_State->channelEpoch) {
         m_Engine->respondData(streamId, data, end);
         flush();
     }
 }
 
-void ClipboardChannel::respondLockReply(quint32 streamId, const QJsonObject& reply)
+void ClipboardChannel::respondLockReply(qint64 epoch, quint32 streamId, const QJsonObject& reply)
 {
-    if (m_Engine) {
+    if (m_Engine && epoch == m_State->channelEpoch) {
         m_Engine->respondLockReply(streamId, reply);
         flush();
     }
 }
 
-void ClipboardChannel::respondError(quint32 streamId, const QString& code, const QString& message)
+void ClipboardChannel::respondError(qint64 epoch, quint32 streamId, const QString& code, const QString& message)
 {
-    if (m_Engine) {
+    if (m_Engine && epoch == m_State->channelEpoch) {
         m_Engine->respondError(streamId, code, message);
         flush();
     }

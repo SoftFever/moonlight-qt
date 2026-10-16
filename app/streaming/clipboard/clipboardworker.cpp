@@ -48,6 +48,9 @@ ClipboardWorker::~ClipboardWorker()
 
 void ClipboardWorker::stop()
 {
+    if (m_Stopped) {
+        return;
+    }
     if (m_Download) {
         failDownload(QString());
     }
@@ -57,14 +60,19 @@ void ClipboardWorker::stop()
     Pasteboard::endTransferActivity(m_ServeActivity);
     m_ServeActivity = nullptr;
 
-    delete m_PollTimer;
-    m_PollTimer = nullptr;
-    delete m_LeaseTimer;
-    m_LeaseTimer = nullptr;
+    // The timers belong to this thread: they are stopped here and deleted with the worker once
+    // the thread has finished. Calls still queued behind stop() find m_Stopped set and return.
+    m_PollTimer->stop();
+    m_LeaseTimer->stop();
+    m_Stopped = true;
 }
 
 void ClipboardWorker::channelOpened(bool hostClipboard)
 {
+    if (m_Stopped) {
+        return;
+    }
+
     qint64 changeCount = Pasteboard::changeCount();
 
     // Connecting never announces: the poll starts from the revision at channel open
@@ -76,7 +84,6 @@ void ClipboardWorker::channelOpened(bool hostClipboard)
     bool focused;
     {
         QMutexLocker lock(&m_State->mutex);
-        m_ChannelEpoch = m_State->channelEpoch;
 
         // When the host has a clipboard it wins at connect, even while its ANNOUNCE is in flight
         if (hostClipboard) {
@@ -96,6 +103,10 @@ void ClipboardWorker::channelOpened(bool hostClipboard)
 
 void ClipboardWorker::channelClosed()
 {
+    if (m_Stopped) {
+        return;
+    }
+
     m_PollTimer->stop();
     m_LeaseTimer->stop();
     m_Served.clear();
@@ -111,6 +122,10 @@ void ClipboardWorker::channelClosed()
 
 void ClipboardWorker::focusChanged(bool focused)
 {
+    if (m_Stopped) {
+        return;
+    }
+
     if (!focused) {
         m_PollTimer->stop();
         return;
@@ -148,6 +163,10 @@ void ClipboardWorker::focusChanged(bool focused)
 
 void ClipboardWorker::pollPasteboard()
 {
+    if (m_Stopped) {
+        return;
+    }
+
     qint64 changeCount = Pasteboard::changeCount();
     if (changeCount == m_LastObservedRevision) {
         return;
@@ -172,6 +191,10 @@ void ClipboardWorker::announceCurrent(qint64 changeCount)
 
 void ClipboardWorker::hostAnnounced()
 {
+    if (m_Stopped) {
+        return;
+    }
+
     bool focused, hasFiles = false;
     {
         QMutexLocker lock(&m_State->mutex);
@@ -233,6 +256,10 @@ void ClipboardWorker::startPull(bool explicitRequest)
 
 void ClipboardWorker::formatsFetched(Token token, const QHash<QString, QByteArray>& data, const QString& error)
 {
+    if (m_Stopped) {
+        return;
+    }
+
     auto it = m_Pulls.find(token);
     if (it == m_Pulls.end()) {
         return;
@@ -317,6 +344,10 @@ void ClipboardWorker::install(const Pull& pull, const QHash<QString, QByteArray>
 
 void ClipboardWorker::bringHostClipboard()
 {
+    if (m_Stopped) {
+        return;
+    }
+
     bool open, hostToClient, hasFiles = false, hasOther = false;
     {
         QMutexLocker lock(&m_State->mutex);
@@ -363,6 +394,7 @@ void ClipboardWorker::startDownload()
         generation = m_State->hostGeneration;
         m_Download->hostEpoch = m_State->hostEpoch;
     }
+    m_Download->startRevision = Pasteboard::changeCount();
     m_Download->activity = Pasteboard::beginTransferActivity();
     m_Download->lastNoticeMs = now();
     showNotice("Bringing the host files...");
@@ -377,6 +409,10 @@ void ClipboardWorker::startDownload()
 
 void ClipboardWorker::requestLockReply(Token token, const QJsonObject& reply)
 {
+    if (m_Stopped) {
+        return;
+    }
+
     if (!m_Download || token != m_DownloadToken) {
         return;
     }
@@ -414,6 +450,10 @@ void ClipboardWorker::requestLockReply(Token token, const QJsonObject& reply)
 
 void ClipboardWorker::requestData(Token token, const QByteArray& data, bool end)
 {
+    if (m_Stopped) {
+        return;
+    }
+
     if (!m_Download || token != m_DownloadToken) {
         return;
     }
@@ -555,9 +595,11 @@ void ClipboardWorker::finishDownload()
     }
 
     // The root stays for as long as this process runs, so a Finder paste is never cut short
-    qint64 revision = Pasteboard::writeFiles(topLevel);
-    m_LastObservedRevision = revision;
-    {
+    bool unchanged = m_Download->hostEpoch == m_State->hostEpoch &&
+                     Pasteboard::changeCount() == m_Download->startRevision;
+    if (unchanged) {
+        qint64 revision = Pasteboard::writeFiles(topLevel);
+        m_LastObservedRevision = revision;
         QMutexLocker lock(&m_State->mutex);
         m_State->syncedRevision = revision;
     }
@@ -567,7 +609,13 @@ void ClipboardWorker::finishDownload()
     m_Download.reset();
     m_DownloadToken = 0;
 
-    showNotice("The host files are on this Mac's clipboard - paste them in Finder");
+    if (unchanged) {
+        showNotice("The host files are on this Mac's clipboard - paste them in Finder");
+    }
+    else {
+        // A newer copy on either side wins the clipboard; the files are still at hand
+        showNotice("The host files are downloaded and shown in Finder (the clipboard changed meanwhile)");
+    }
 }
 
 void ClipboardWorker::failDownload(const QString& message)
@@ -605,6 +653,10 @@ void ClipboardWorker::failDownload(const QString& message)
 
 void ClipboardWorker::requestError(Token token, const QString& code)
 {
+    if (m_Stopped) {
+        return;
+    }
+
     if (m_Download && token == m_DownloadToken) {
         if (code == Error::TooLarge) {
             failDownload("The host files are larger than the transfer size limit");
@@ -626,56 +678,72 @@ bool ClipboardWorker::fenceHolds(qint64 revision)
     return snapshot.changeCount == revision && !snapshot.sensitive;
 }
 
-void ClipboardWorker::serveGet(quint32 streamId, qint64 revision, const QString& mime, qint64 maxItemSize)
+void ClipboardWorker::respondError(qint64 epoch, quint32 streamId, const QString& code)
 {
-    auto respondError = [this, streamId](const char* code) {
-        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, streamId, code] {
-            channel->respondError(streamId, code, QString());
-        }, Qt::QueuedConnection);
-    };
+    QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, epoch, streamId, code] {
+        channel->respondError(epoch, streamId, code, QString());
+    }, Qt::QueuedConnection);
+}
 
+void ClipboardWorker::serveBuffer(qint64 epoch, quint32 streamId, const QByteArray& data)
+{
+    if (data.isEmpty()) {
+        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, epoch, streamId] {
+            channel->respondData(epoch, streamId, QByteArray(), true);
+        }, Qt::QueuedConnection);
+        return;
+    }
+
+    // Handed over in chunks as the channel asks for them, so its write queue stays bounded
+    Served served;
+    served.epoch = epoch;
+    served.buffer = data;
+    m_Served.insert(streamId, std::move(served));
+    wantData(streamId);
+}
+
+void ClipboardWorker::serveGet(qint64 epoch, quint32 streamId, qint64 revision, const QString& mime, qint64 maxItemSize)
+{
+    if (m_Stopped) {
+        return;
+    }
     if (!fenceHolds(revision)) {
-        respondError(Error::StaleGeneration);
+        respondError(epoch, streamId, Error::StaleGeneration);
         return;
     }
 
     QByteArray data;
     if (!Pasteboard::read(mime, maxItemSize, &data)) {
-        respondError(data.size() > maxItemSize ? Error::TooLarge : Error::IoError);
+        respondError(epoch, streamId, data.size() > maxItemSize ? Error::TooLarge : Error::IoError);
         return;
     }
 
     if (!fenceHolds(revision)) {
-        respondError(Error::StaleGeneration);
+        respondError(epoch, streamId, Error::StaleGeneration);
         return;
     }
 
-    qInfo() << "Clipboard: served" << mime << "(" << data.size() << "bytes) to the host";
-    QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, streamId, data] {
-        channel->respondData(streamId, data, true);
-    }, Qt::QueuedConnection);
+    qInfo() << "Clipboard: serving" << mime << "(" << data.size() << "bytes) to the host";
+    serveBuffer(epoch, streamId, data);
 }
 
-void ClipboardWorker::serveLock(quint32 streamId, qint64 revision, qint64 maxTransferSize)
+void ClipboardWorker::serveLock(qint64 epoch, quint32 streamId, qint64 revision, qint64 maxTransferSize)
 {
-    auto respondError = [this, streamId](const QString& code) {
-        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, streamId, code] {
-            channel->respondError(streamId, code, QString());
-        }, Qt::QueuedConnection);
-    };
-
+    if (m_Stopped) {
+        return;
+    }
     if (m_Leases.size() >= k_MaxLeases) {
-        respondError(Error::Busy);
+        respondError(epoch, streamId, Error::Busy);
         return;
     }
     if (!fenceHolds(revision)) {
-        respondError(Error::StaleGeneration);
+        respondError(epoch, streamId, Error::StaleGeneration);
         return;
     }
 
     QStringList paths = Pasteboard::filePaths();
     if (paths.isEmpty()) {
-        respondError(Error::IoError);
+        respondError(epoch, streamId, Error::IoError);
         return;
     }
 
@@ -683,12 +751,12 @@ void ClipboardWorker::serveLock(quint32 streamId, qint64 revision, qint64 maxTra
     Lease lease;
     QString errorCode;
     if (!buildManifest(paths, maxTransferSize, &lease.manifest, &errorCode)) {
-        respondError(errorCode);
+        respondError(epoch, streamId, errorCode);
         return;
     }
 
     if (!fenceHolds(revision)) {
-        respondError(Error::StaleGeneration);
+        respondError(epoch, streamId, Error::StaleGeneration);
         return;
     }
 
@@ -702,76 +770,71 @@ void ClipboardWorker::serveLock(quint32 streamId, qint64 revision, qint64 maxTra
     };
     m_Leases.insert(leaseId, std::move(lease));
 
-    QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, streamId, reply] {
-        channel->respondLockReply(streamId, reply);
+    QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, epoch, streamId, reply] {
+        channel->respondLockReply(epoch, streamId, reply);
     }, Qt::QueuedConnection);
 }
 
-void ClipboardWorker::serveFileList(quint32 streamId, const QJsonObject& request)
+void ClipboardWorker::serveFileList(qint64 epoch, quint32 streamId, const QJsonObject& request)
 {
+    if (m_Stopped) {
+        return;
+    }
+
     qint64 leaseId;
-    QString error;
-    QByteArray list;
-
     if (!readUInt(request, "lease", &leaseId)) {
-        error = Error::BadRequest;
-    }
-    else if (!m_Leases.contains(leaseId)) {
-        error = Error::UnknownLease;
-    }
-    else {
-        Lease& lease = m_Leases[leaseId];
-        lease.lastUsedMs = now();
-        for (const ManifestEntry& entry : std::as_const(lease.manifest.entries)) {
-            list.append(encodeManifestEntry(entry));
-        }
+        respondError(epoch, streamId, Error::BadRequest);
+        return;
     }
 
-    QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, streamId, error, list] {
-        if (error.isEmpty()) {
-            channel->respondData(streamId, list, true);
-        }
-        else {
-            channel->respondError(streamId, error, QString());
-        }
-    }, Qt::QueuedConnection);
+    auto it = m_Leases.find(leaseId);
+    if (it == m_Leases.end()) {
+        respondError(epoch, streamId, Error::UnknownLease);
+        return;
+    }
+
+    it->lastUsedMs = now();
+    QByteArray list;
+    for (const ManifestEntry& entry : std::as_const(it->manifest.entries)) {
+        list.append(encodeManifestEntry(entry));
+    }
+    serveBuffer(epoch, streamId, list);
 }
 
-void ClipboardWorker::serveFile(quint32 streamId, const QJsonObject& request)
+void ClipboardWorker::serveFile(qint64 epoch, quint32 streamId, const QJsonObject& request)
 {
-    auto respondError = [this, streamId](const QString& code) {
-        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, streamId, code] {
-            channel->respondError(streamId, code, QString());
-        }, Qt::QueuedConnection);
-    };
+    if (m_Stopped) {
+        return;
+    }
 
     qint64 leaseId, index, offset, length;
     if (!readUInt(request, "lease", &leaseId) || !readUInt(request, "index", &index) ||
             !readUInt(request, "offset", &offset) || !readUInt(request, "length", &length)) {
-        respondError(Error::BadRequest);
+        respondError(epoch, streamId, Error::BadRequest);
         return;
     }
 
     auto it = m_Leases.find(leaseId);
     if (it == m_Leases.end() || index >= it->manifest.local.size()) {
-        respondError(Error::UnknownLease);
+        respondError(epoch, streamId, Error::UnknownLease);
         return;
     }
     it->lastUsedMs = now();
 
     const LocalEntry& entry = it->manifest.local[index];
     Served served;
+    served.epoch = epoch;
     served.lease = leaseId;
     served.reader = std::make_shared<EntryReader>();
     QString errorCode;
     if (!served.reader->open(entry, offset, length, &errorCode)) {
-        respondError(errorCode);
+        respondError(epoch, streamId, errorCode);
         return;
     }
 
     if (length == 0) {
-        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, streamId] {
-            channel->respondData(streamId, QByteArray(), true);
+        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, epoch, streamId] {
+            channel->respondData(epoch, streamId, QByteArray(), true);
         }, Qt::QueuedConnection);
         return;
     }
@@ -786,31 +849,40 @@ void ClipboardWorker::serveFile(quint32 streamId, const QJsonObject& request)
 void ClipboardWorker::wantData(quint32 streamId)
 {
     auto it = m_Served.find(streamId);
-    if (it == m_Served.end()) {
+    if (m_Stopped || it == m_Served.end()) {
         return;
     }
 
+    qint64 epoch = it->epoch;
     QString errorCode;
-    QByteArray chunk = it->reader->read(k_FileChunk, &errorCode);
-    if (!errorCode.isEmpty()) {
-        m_Served.erase(it);
-        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, streamId, errorCode] {
-            channel->respondError(streamId, errorCode, "Reading the file failed");
-        }, Qt::QueuedConnection);
+    QByteArray chunk;
+    bool end;
+    if (it->reader) {
+        chunk = it->reader->read(k_FileChunk, &errorCode);
+        end = it->reader->remaining() == 0;
     }
     else {
-        bool end = it->reader->remaining() == 0;
+        chunk = it->buffer.mid(it->offset, k_FileChunk);
+        it->offset += chunk.size();
+        end = it->offset >= it->buffer.size();
+    }
+
+    if (!errorCode.isEmpty()) {
+        m_Served.erase(it);
+        respondError(epoch, streamId, errorCode);
+    }
+    else {
         qint64 leaseId = it->lease;
         if (end) {
             m_Served.erase(it);
         }
 
-        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, streamId, chunk, end] {
-            channel->respondData(streamId, chunk, end);
+        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, epoch, streamId, chunk, end] {
+            channel->respondData(epoch, streamId, chunk, end);
         }, Qt::QueuedConnection);
 
         auto lease = m_Leases.find(leaseId);
-        if (lease != m_Leases.end()) {
+        if (leaseId != 0 && lease != m_Leases.end()) {
             lease->servedBytes += chunk.size();
             reportServeProgress(leaseId);
         }
@@ -841,6 +913,10 @@ void ClipboardWorker::reportServeProgress(qint64 leaseId)
 
 void ClipboardWorker::cancelServe(quint32 streamId)
 {
+    if (m_Stopped) {
+        return;
+    }
+
     m_Served.remove(streamId);
     if (m_Served.isEmpty()) {
         Pasteboard::endTransferActivity(m_ServeActivity);
@@ -850,11 +926,19 @@ void ClipboardWorker::cancelServe(quint32 streamId)
 
 void ClipboardWorker::unlock(qint64 lease)
 {
+    if (m_Stopped) {
+        return;
+    }
+
     m_Leases.remove(lease);
 }
 
 void ClipboardWorker::expireLeases()
 {
+    if (m_Stopped) {
+        return;
+    }
+
     for (auto it = m_Leases.begin(); it != m_Leases.end();) {
         if (now() - it->lastUsedMs > k_LeaseIdleMs) {
             it = m_Leases.erase(it);

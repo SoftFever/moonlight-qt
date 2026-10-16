@@ -61,10 +61,11 @@ public:
     void cancelRequest(Token token);
     void consumed(Token token, qint64 bytes);
 
-    // Responses to host requests the worker served
-    void respondData(quint32 streamId, const QByteArray& data, bool end);
-    void respondLockReply(quint32 streamId, const QJsonObject& reply);
-    void respondError(quint32 streamId, const QString& code, const QString& message);
+    // Responses to host requests the worker served, tagged with the channel epoch the request
+    // arrived under; a response for an earlier channel is dropped
+    void respondData(qint64 epoch, quint32 streamId, const QByteArray& data, bool end);
+    void respondLockReply(qint64 epoch, quint32 streamId, const QJsonObject& reply);
+    void respondError(qint64 epoch, quint32 streamId, const QString& code, const QString& message);
 
 private:
     void engineOpened(const Clipboard::HelloReply& reply) override;
@@ -96,6 +97,7 @@ private:
     void flush();
     void onTick();
     void finishFetch(Fetch* fetch);
+    void cancelFetchesUpTo(qint64 generation, const QString& code);
     void failFetchStream(quint32 streamId, const QString& code);
     qint64 now() const { return m_Clock.elapsed(); }
 

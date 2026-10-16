@@ -153,6 +153,25 @@ bool readOptionalUInt(const QJsonObject& object, const char* key, qint64 default
     return toUInt(v, value);
 }
 
+bool readOptionalInt(const QJsonObject& object, const char* key, qint64 defaultValue, qint64* value)
+{
+    QJsonValue v = object.value(QLatin1String(key));
+    if (v.isUndefined()) {
+        *value = defaultValue;
+        return true;
+    }
+    if (!v.isDouble()) {
+        return false;
+    }
+
+    double d = v.toDouble();
+    if (!(std::fabs(d) <= static_cast<double>(k_MaxJsonInteger)) || std::floor(d) != d) {
+        return false;
+    }
+    *value = static_cast<qint64>(d);
+    return true;
+}
+
 bool readString(const QJsonObject& object, const char* key, QString* value)
 {
     QJsonValue v = object.value(QLatin1String(key));
@@ -199,7 +218,7 @@ bool parseManifestEntry(const QByteArray& line, ManifestEntry* entry)
     return readUInt(object, "index", &entry->index) &&
            readString(object, "path", &entry->path) &&
            readUInt(object, "size", &entry->size) &&
-           readOptionalUInt(object, "mtime", 0, &entry->mtime) &&
+           readOptionalInt(object, "mtime", 0, &entry->mtime) &&
            readOptionalBool(object, "dir", false, &entry->dir);
 }
 
