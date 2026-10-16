@@ -1506,6 +1506,97 @@ Flickable {
         }
 
         GroupBox {
+            id: clipboardSettingsGroupBox
+            width: (parent.width - (parent.leftPadding + parent.rightPadding))
+            padding: 12
+            title: "<font color=\"skyblue\">" + qsTr("Clipboard Settings") + "</font>"
+            font.pointSize: 12
+
+            Column {
+                anchors.fill: parent
+                spacing: 5
+
+                Label {
+                    width: parent.width
+                    text: qsTr("Clipboard sync")
+                    font.pointSize: 12
+                    wrapMode: Text.Wrap
+                }
+
+                AutoResizingComboBox {
+                    id: clipboardSyncComboBox
+                    textRole: "text"
+                    model: ListModel {
+                        id: clipboardSyncListModel
+                        ListElement {
+                            text: qsTr("Both directions")
+                            val: StreamingPreferences.CS_BIDIRECTIONAL
+                        }
+                        ListElement {
+                            text: qsTr("From the host only")
+                            val: StreamingPreferences.CS_HOST_TO_CLIENT
+                        }
+                        ListElement {
+                            text: qsTr("To the host only")
+                            val: StreamingPreferences.CS_CLIENT_TO_HOST
+                        }
+                        ListElement {
+                            text: qsTr("Off")
+                            val: StreamingPreferences.CS_DISABLED
+                        }
+                    }
+
+                    // ignore setting the index at first, and actually set it when the component is loaded
+                    Component.onCompleted: {
+                        currentIndex = 0
+                        for (var i = 0; i < clipboardSyncListModel.count; i++) {
+                            if (prefs.clipboardSync === clipboardSyncListModel.get(i).val) {
+                                currentIndex = i
+                                break
+                            }
+                        }
+                    }
+
+                    // ::onActivated must be used, as it only listens for when the index is changed by a human
+                    onActivated: {
+                        prefs.clipboardSync = clipboardSyncListModel.get(currentIndex).val
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 10000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Shares the clipboard with hosts that support it while streaming. Press Ctrl+Alt+Shift+H to bring the host's files or a large host clipboard to this device.")
+                }
+
+                CheckBox {
+                    id: clipboardFilesCheck
+                    hoverEnabled: true
+                    width: parent.width
+                    text: qsTr("Copy files through the clipboard")
+                    font.pointSize: 12
+                    enabled: prefs.clipboardSync !== StreamingPreferences.CS_DISABLED
+                    checked: prefs.clipboardFiles
+                    onCheckedChanged: {
+                        prefs.clipboardFiles = checked
+                    }
+                }
+
+                CheckBox {
+                    id: mapMacShortcutsCheck
+                    visible: Qt.platform.os === "osx"
+                    hoverEnabled: true
+                    width: parent.width
+                    text: qsTr("Send Cmd+C, Cmd+V and other editing shortcuts to the host as Ctrl shortcuts")
+                    font.pointSize: 12
+                    checked: prefs.mapMacShortcuts
+                    onCheckedChanged: {
+                        prefs.mapMacShortcuts = checked
+                    }
+                }
+            }
+        }
+
+        GroupBox {
             id: gamepadSettingsGroupBox
             visible: !hostMode
             width: (parent.width - (parent.leftPadding + parent.rightPadding))

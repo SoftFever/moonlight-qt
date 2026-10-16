@@ -11,6 +11,8 @@
 #include "audio/renderers/renderer.h"
 #include "video/overlaymanager.h"
 
+class ClipboardSession;
+
 class SupportedVideoFormatList : public QList<int>
 {
 public:
@@ -125,6 +127,10 @@ public:
 
     void setShouldExit(bool quitHostApp = false);
 
+    // Ctrl+Alt+Shift+H: brings the host's files, or a host clipboard too large to sync on its
+    // own, to this device's clipboard
+    void bringHostClipboard();
+
 signals:
     void stageStarting(QString stage);
 
@@ -170,6 +176,13 @@ private:
     void notifyMouseEmulationMode(bool enabled);
 
     void updateOptimalWindowDisplayMode();
+
+    void startClipboard();
+
+    void stopClipboard();
+
+    // Hands an input event to the input handler (the clipboard barrier replays through this)
+    void dispatchInputEvent(const SDL_Event& event);
 
     enum class DecoderAvailability {
         None,
@@ -260,6 +273,7 @@ private:
     QQuickWindow* m_QtWindow;
     bool m_UnexpectedTermination;
     SdlInputHandler* m_InputHandler;
+    ClipboardSession* m_Clipboard;
     int m_MouseEmulationRefCount;
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;

@@ -51,6 +51,9 @@
 #define SER_SWAPFACEBUTTONS "swapfacebuttons"
 #define SER_CAPTURESYSKEYS "capturesyskeys"
 #define SER_KEEPAWAKE "keepawake"
+#define SER_CLIPBOARDSYNC "clipboardsync"
+#define SER_CLIPBOARDFILES "clipboardfiles"
+#define SER_MAPMACSHORTCUTS "mapmacshortcuts"
 #define SER_LANGUAGE "language"
 #define SER_RENDERER "renderer"
 #define SER_HOSTSTREAMSETTINGS "hoststreamsettings"
@@ -87,6 +90,9 @@ static const struct {
     { SER_VIDEOCFG, "videoCodecConfig" },
     { SER_YUV444, "enableYUV444" },
     { SER_SHOWPERFOVERLAY, "showPerformanceOverlay" },
+    { SER_CLIPBOARDSYNC, "clipboardSync" },
+    { SER_CLIPBOARDFILES, "clipboardFiles" },
+    { SER_MAPMACSHORTCUTS, "mapMacShortcuts" },
 };
 
 Q_GLOBAL_STATIC(QReadWriteLock, s_GlobalPrefsLock)
@@ -235,6 +241,10 @@ void StreamingPreferences::reload()
     reverseScrollDirection = settings.value(SER_REVERSESCROLL, false).toBool();
     swapFaceButtons = settings.value(SER_SWAPFACEBUTTONS, false).toBool();
     keepAwake = settings.value(SER_KEEPAWAKE, true).toBool();
+    clipboardSync = static_cast<ClipboardSyncMode>(settings.value(SER_CLIPBOARDSYNC,
+                                                                  static_cast<int>(ClipboardSyncMode::CS_BIDIRECTIONAL)).toInt());
+    clipboardFiles = settings.value(SER_CLIPBOARDFILES, true).toBool();
+    mapMacShortcuts = settings.value(SER_MAPMACSHORTCUTS, true).toBool();
     enableHdr = settings.value(SER_HDR, false).toBool();
     captureSysKeysMode = static_cast<CaptureSysKeysMode>(settings.value(SER_CAPTURESYSKEYS,
                                                          static_cast<int>(CaptureSysKeysMode::CSK_OFF)).toInt());
@@ -473,6 +483,9 @@ void StreamingPreferences::save()
     settings.setValue(SER_SWAPFACEBUTTONS, swapFaceButtons);
     settings.setValue(SER_CAPTURESYSKEYS, captureSysKeysMode);
     settings.setValue(SER_KEEPAWAKE, keepAwake);
+    settings.setValue(SER_CLIPBOARDSYNC, static_cast<int>(clipboardSync));
+    settings.setValue(SER_CLIPBOARDFILES, clipboardFiles);
+    settings.setValue(SER_MAPMACSHORTCUTS, mapMacShortcuts);
 }
 
 void StreamingPreferences::saveHostOverrides()

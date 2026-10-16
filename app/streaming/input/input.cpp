@@ -19,6 +19,7 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
       m_PendingMouseButtonsAllUpOnVideoRegionLeave(false),
       m_PointerRegionLockActive(false),
       m_PointerRegionLockToggledByUser(false),
+      m_ShortcutMapper(this),
       m_FakeMouseCaptureActive(false),
       m_KeyboardCaptureActive(false),
       m_CaptureSystemKeysMode(prefs.captureSysKeysMode),
@@ -39,6 +40,11 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     if (!WMUtils::isRunningDesktopEnvironment()) {
         m_CaptureSystemKeysMode = StreamingPreferences::CSK_ALWAYS;
     }
+
+#ifdef Q_OS_DARWIN
+    // Cmd is the Mac's shortcut modifier, so its editing shortcuts reach the host as Ctrl ones
+    m_ShortcutMapper.setEnabled(prefs.mapMacShortcuts);
+#endif
 
     // SDL3 breaks our auto-capture-on-leave logic because the mouse focus has already
     // been lost by the time we attempt to call SDL_CaptureMouse(). Fortunately, SDL3's
@@ -134,6 +140,15 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     m_SpecialKeyCombos[KeyComboToggleKeyboardGrab].keyCode = SDLK_k;
     m_SpecialKeyCombos[KeyComboToggleKeyboardGrab].scanCode = SDL_SCANCODE_K;
     m_SpecialKeyCombos[KeyComboToggleKeyboardGrab].enabled = WMUtils::isRunningDesktopEnvironment();
+
+    m_SpecialKeyCombos[KeyComboBringHostClipboard].keyCombo = KeyComboBringHostClipboard;
+    m_SpecialKeyCombos[KeyComboBringHostClipboard].keyCode = SDLK_h;
+    m_SpecialKeyCombos[KeyComboBringHostClipboard].scanCode = SDL_SCANCODE_H;
+#ifdef HAVE_CLIPBOARD_SYNC
+    m_SpecialKeyCombos[KeyComboBringHostClipboard].enabled = true;
+#else
+    m_SpecialKeyCombos[KeyComboBringHostClipboard].enabled = false;
+#endif
 
     m_OldIgnoreDevices = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES);
     m_OldIgnoreDevicesExcept = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT);

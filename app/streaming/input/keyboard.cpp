@@ -177,9 +177,38 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
         updateKeyboardGrabState();
         break;
 
+    case KeyComboBringHostClipboard:
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Detected bring host clipboard combo");
+        Session::get()->bringHostClipboard();
+        break;
+
     default:
         Q_UNREACHABLE();
     }
+}
+
+bool SdlInputHandler::isShortcutMappingEnabled() const
+{
+    return m_ShortcutMapper.isEnabled();
+}
+
+void SdlInputHandler::consumeHeldCommand()
+{
+    m_ShortcutMapper.consumeHeldCommand();
+}
+
+void SdlInputHandler::sendMappedKey(short keyCode, bool down, char modifiers)
+{
+    // Tracked like any other key, so raiseAllKeys() releases a chord cut short by focus loss
+    if (down) {
+        m_KeysDown.insert(MAKE_KEYPRESS_STATE(keyCode, modifiers, 0));
+    }
+    else {
+        m_KeysDown.remove(MAKE_KEYPRESS_STATE(keyCode, modifiers, 0));
+    }
+
+    LiSendKeyboardEvent2(keyCode, down ? KEY_ACTION_DOWN : KEY_ACTION_UP, modifiers, 0);
 }
 
 void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
@@ -224,6 +253,10 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
                 return;
             }
         }
+    }
+
+    if (m_ShortcutMapper.handleKeyEvent(event, isSystemKeyCaptureActive())) {
+        return;
     }
 
     // Set modifier flags
@@ -520,6 +553,8 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
 
 void SdlInputHandler::raiseAllKeys()
 {
+    m_ShortcutMapper.reset();
+
     if (m_KeysDown.isEmpty()) {
         return;
     }

@@ -321,6 +321,12 @@ StreamCommandLineParser::StreamCommandLineParser()
         {"fullscreen", StreamingPreferences::CSK_FULLSCREEN},
         {"always",     StreamingPreferences::CSK_ALWAYS},
     };
+    m_ClipboardSyncMap = {
+        {"disabled",       StreamingPreferences::CS_DISABLED},
+        {"host-to-client", StreamingPreferences::CS_HOST_TO_CLIENT},
+        {"client-to-host", StreamingPreferences::CS_CLIENT_TO_HOST},
+        {"bidirectional",  StreamingPreferences::CS_BIDIRECTIONAL},
+    };
 }
 
 StreamCommandLineParser::~StreamCommandLineParser()
@@ -371,6 +377,9 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     parser.addChoiceOption("capture-system-keys", "capture system key combos", m_CaptureSysKeysModeMap.keys());
     parser.addChoiceOption("video-codec", "video codec", m_VideoCodecMap.keys());
     parser.addChoiceOption("video-decoder", "video decoder", m_VideoDecoderMap.keys());
+    parser.addChoiceOption("clipboard-sync", "clipboard sync with the host", m_ClipboardSyncMap.keys());
+    parser.addToggleOption("clipboard-files", "copying files through the clipboard");
+    parser.addToggleOption("map-mac-shortcuts", "sending Cmd+C/X/V/A/Z to the host as Ctrl shortcuts");
 
     if (!parser.parse(args)) {
         parser.showError(parser.errorText());
@@ -491,6 +500,13 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     // Resolve --yuv444 and --no-yuv444 options
     preferences->enableYUV444 = parser.getToggleOptionValue("yuv444", preferences->enableYUV444);
     
+    // Resolve --clipboard-sync, --[no-]clipboard-files and --[no-]map-mac-shortcuts options
+    if (parser.isSet("clipboard-sync")) {
+        preferences->clipboardSync = mapValue(m_ClipboardSyncMap, parser.getChoiceOptionValue("clipboard-sync"));
+    }
+    preferences->clipboardFiles = parser.getToggleOptionValue("clipboard-files", preferences->clipboardFiles);
+    preferences->mapMacShortcuts = parser.getToggleOptionValue("map-mac-shortcuts", preferences->mapMacShortcuts);
+
     // Resolve --capture-system-keys option
     if (parser.isSet("capture-system-keys")) {
         preferences->captureSysKeysMode = mapValue(m_CaptureSysKeysModeMap, parser.getChoiceOptionValue("capture-system-keys"));
@@ -557,6 +573,9 @@ QStringList StreamCommandLineParser::toArguments(const StreamingPreferences& pre
     choice("video-codec", m_VideoCodecMap.key(preferences.videoCodecConfig));
     toggle("yuv444", preferences.enableYUV444);
     toggle("performance-overlay", preferences.showPerformanceOverlay);
+    choice("clipboard-sync", m_ClipboardSyncMap.key(preferences.clipboardSync));
+    toggle("clipboard-files", preferences.clipboardFiles);
+    toggle("map-mac-shortcuts", preferences.mapMacShortcuts);
 
     return arguments;
 }

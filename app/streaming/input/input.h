@@ -2,6 +2,7 @@
 
 #include "settings/streamingpreferences.h"
 #include "backend/computermanager.h"
+#include "streaming/clipboard/shortcutmapper.h"
 
 #include "SDL_compat.h"
 
@@ -81,7 +82,7 @@ struct DualSenseOutputReport{
 #define GAMEPAD_HAPTIC_SIMPLE_HIFREQ_MOTOR_WEIGHT 0.33
 #define GAMEPAD_HAPTIC_SIMPLE_LOWFREQ_MOTOR_WEIGHT 0.8
 
-class SdlInputHandler
+class SdlInputHandler : private ShortcutMapper::Sink
 {
 public:
     explicit SdlInputHandler(StreamingPreferences& prefs, int streamWidth, int streamHeight);
@@ -134,6 +135,11 @@ public:
 
     void raiseAllKeys();
 
+    bool isShortcutMappingEnabled() const;
+
+    // A held Cmd key-down belongs to a paste chord the clipboard barrier intercepted
+    void consumeHeldCommand();
+
     void notifyMouseLeave();
 
     void notifyFocusLost();
@@ -168,6 +174,7 @@ private:
         KeyComboTogglePointerRegionLock,
         KeyComboQuitAndExit,
         KeyComboToggleKeyboardGrab,
+        KeyComboBringHostClipboard,
         KeyComboMax
     };
 
@@ -187,6 +194,8 @@ private:
     void handleRelativeFingerEvent(SDL_TouchFingerEvent* event);
 
     void performSpecialKeyCombo(KeyCombo combo);
+
+    void sendMappedKey(short keyCode, bool down, char modifiers) override;
 
     static
     Uint32 longPressTimerCallback(Uint32 interval, void* param);
@@ -219,6 +228,7 @@ private:
     int m_GamepadMask;
     GamepadState m_GamepadState[MAX_GAMEPADS];
     QSet<uint32_t> m_KeysDown;
+    ShortcutMapper m_ShortcutMapper;
     bool m_FakeMouseCaptureActive;
     bool m_KeyboardCaptureActive;
     QString m_OldIgnoreDevices;

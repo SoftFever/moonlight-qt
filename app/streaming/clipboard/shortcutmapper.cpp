@@ -1,0 +1,156 @@
+#include "shortcutmapper.h"
+
+#include <Limelight.h>
+
+#define VK_A 0x41
+#define VK_LCONTROL 0xA2
+#define VK_LWIN 0x5B
+#define VK_RWIN 0x5C
+#define VK_FLAG 0x8000
+
+ShortcutMapper::ShortcutMapper(Sink* sink)
+    : m_Sink(sink),
+      m_Enabled(false),
+      m_HeldCommand(HeldCommand::None),
+      m_HeldCommandScancode(SDL_SCANCODE_UNKNOWN)
+{
+}
+
+void ShortcutMapper::setEnabled(bool enabled)
+{
+    m_Enabled = enabled;
+}
+
+bool ShortcutMapper::isMappedScancode(SDL_Scancode scancode)
+{
+    switch (scancode) {
+    case SDL_SCANCODE_C:
+    case SDL_SCANCODE_X:
+    case SDL_SCANCODE_V:
+    case SDL_SCANCODE_A:
+    case SDL_SCANCODE_Z:
+        return true;
+    default:
+        return false;
+    }
+}
+
+short ShortcutMapper::virtualKeyFor(SDL_Scancode scancode)
+{
+    // The letter keys' virtual keys follow their scancodes, as in SdlInputHandler::handleKeyEvent()
+    return static_cast<short>(((scancode - SDL_SCANCODE_A) + VK_A) | VK_FLAG);
+}
+
+char ShortcutMapper::otherModifiers(Uint16 mod)
+{
+    char modifiers = 0;
+    if (mod & KMOD_SHIFT) {
+        modifiers |= MODIFIER_SHIFT;
+    }
+    if (mod & KMOD_ALT) {
+        modifiers |= MODIFIER_ALT;
+    }
+    return modifiers;
+}
+
+bool ShortcutMapper::handleKeyEvent(const SDL_KeyboardEvent* event, bool systemKeyCapture)
+{
+    if (!m_Enabled || event->repeat) {
+        return false;
+    }
+
+    SDL_Scancode scancode = event->keysym.scancode;
+    Uint16 mod = event->keysym.mod;
+    bool down = event->state == SDL_PRESSED;
+
+    if (scancode == SDL_SCANCODE_LGUI || scancode == SDL_SCANCODE_RGUI) {
+        if (!systemKeyCapture) {
+            // The input handler drops Cmd entirely without capture
+            return false;
+        }
+
+        if (down) {
+            if (m_HeldCommand != HeldCommand::None) {
+                // The other Cmd key is already being tracked; this one takes the normal path
+                return false;
+            }
+            m_HeldCommand = HeldCommand::Held;
+            m_HeldCommandScancode = scancode;
+            return true;
+        }
+
+        if (scancode != m_HeldCommandScancode || m_HeldCommand == HeldCommand::None) {
+            return false;
+        }
+
+        HeldCommand state = m_HeldCommand;
+        m_HeldCommand = HeldCommand::None;
+        m_HeldCommandScancode = SDL_SCANCODE_UNKNOWN;
+
+        switch (state) {
+        case HeldCommand::Held:
+        {
+            // Cmd pressed and released alone: send it as a tap
+            short keyCode = static_cast<short>((scancode == SDL_SCANCODE_LGUI ? VK_LWIN : VK_RWIN) | VK_FLAG);
+            m_Sink->sendMappedKey(keyCode, true, MODIFIER_META | MODIFIER_EXTENDED);
+            m_Sink->sendMappedKey(keyCode, false, MODIFIER_EXTENDED);
+            return true;
+        }
+        case HeldCommand::Consumed:
+            return true;
+        default:
+            // Its key-down went out ahead of another key, so the normal path sends the key-up
+            return false;
+        }
+    }
+
+    if (isMappedScancode(scancode)) {
+        if (down && (mod & KMOD_GUI) && !(mod & KMOD_CTRL)) {
+            if (m_HeldCommand == HeldCommand::Held) {
+                m_HeldCommand = HeldCommand::Consumed;
+            }
+
+            char modifiers = MODIFIER_CTRL | otherModifiers(mod);
+            if (m_MappedKeysDown.isEmpty()) {
+                m_Sink->sendMappedKey(static_cast<short>(VK_LCONTROL | VK_FLAG), true, modifiers);
+            }
+            m_MappedKeysDown.insert(scancode);
+            m_Sink->sendMappedKey(virtualKeyFor(scancode), true, modifiers);
+            return true;
+        }
+
+        if (!down && m_MappedKeysDown.contains(scancode)) {
+            // Released keys of a chord go up as they went down, whatever happened to Cmd meanwhile
+            char modifiers = MODIFIER_CTRL | otherModifiers(mod);
+            m_MappedKeysDown.remove(scancode);
+            m_Sink->sendMappedKey(virtualKeyFor(scancode), false, modifiers);
+            if (m_MappedKeysDown.isEmpty()) {
+                m_Sink->sendMappedKey(static_cast<short>(VK_LCONTROL | VK_FLAG), false, otherModifiers(mod));
+            }
+            return true;
+        }
+    }
+
+    if (down && m_HeldCommand == HeldCommand::Held) {
+        // Another key while Cmd is held: Cmd is a real modifier for it, so it goes out first
+        short keyCode = static_cast<short>((m_HeldCommandScancode == SDL_SCANCODE_LGUI ? VK_LWIN : VK_RWIN) | VK_FLAG);
+        m_Sink->sendMappedKey(keyCode, true, MODIFIER_META | MODIFIER_EXTENDED);
+        m_HeldCommand = HeldCommand::Sent;
+    }
+
+    return false;
+}
+
+void ShortcutMapper::consumeHeldCommand()
+{
+    if (m_HeldCommand == HeldCommand::Held) {
+        m_HeldCommand = HeldCommand::Consumed;
+    }
+}
+
+void ShortcutMapper::reset()
+{
+    m_HeldCommand = HeldCommand::None;
+    m_HeldCommandScancode = SDL_SCANCODE_UNKNOWN;
+    m_MappedKeysDown.clear();
+}

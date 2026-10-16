@@ -193,6 +193,7 @@ SOURCES += \
     streaming/input/keyboard.cpp \
     streaming/input/mouse.cpp \
     streaming/input/reltouch.cpp \
+    streaming/clipboard/shortcutmapper.cpp \
     streaming/session.cpp \
     streaming/audio/audio.cpp \
     streaming/audio/renderers/sdlaud.cpp \
@@ -233,6 +234,7 @@ HEADERS += \
     cli/startstream.h \
     settings/streamingpreferences.h \
     streaming/input/input.h \
+    streaming/clipboard/shortcutmapper.h \
     streaming/session.h \
     streaming/audio/renderers/renderer.h \
     streaming/audio/renderers/sdl.h \
@@ -250,6 +252,30 @@ HEADERS += \
 
 macx {
     SOURCES += backend/streamprocessmanager_mac.mm
+}
+
+# Clipboard sync with Sunshine hosts (macOS client for now)
+macx {
+    DEFINES += HAVE_CLIPBOARD_SYNC
+    SOURCES += \
+        streaming/clipboard/channel.cpp \
+        streaming/clipboard/channelengine.cpp \
+        streaming/clipboard/clipboardsession.cpp \
+        streaming/clipboard/clipboardworker.cpp \
+        streaming/clipboard/filetransfer.cpp \
+        streaming/clipboard/pastebarrier.cpp \
+        streaming/clipboard/pasteboard_mac.mm \
+        streaming/clipboard/protocol.cpp
+    HEADERS += \
+        streaming/clipboard/channel.h \
+        streaming/clipboard/channelengine.h \
+        streaming/clipboard/clipboardsession.h \
+        streaming/clipboard/clipboardstate.h \
+        streaming/clipboard/clipboardworker.h \
+        streaming/clipboard/filetransfer.h \
+        streaming/clipboard/pastebarrier.h \
+        streaming/clipboard/pasteboard.h \
+        streaming/clipboard/protocol.h
 }
 
 # Platform-specific renderers and decoders

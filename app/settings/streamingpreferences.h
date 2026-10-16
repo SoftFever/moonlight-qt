@@ -140,6 +140,16 @@ public:
     };
     Q_ENUM(CaptureSysKeysMode);
 
+    // Directions the clipboard is synced in while streaming
+    enum ClipboardSyncMode
+    {
+        CS_DISABLED,
+        CS_HOST_TO_CLIENT,
+        CS_CLIENT_TO_HOST,
+        CS_BIDIRECTIONAL,
+    };
+    Q_ENUM(ClipboardSyncMode);
+
     Q_PROPERTY(QString hostUuid READ hostUuid CONSTANT)
     Q_PROPERTY(int width MEMBER width NOTIFY displayModeChanged)
     Q_PROPERTY(int height MEMBER height NOTIFY displayModeChanged)
@@ -177,6 +187,9 @@ public:
     Q_PROPERTY(bool reverseScrollDirection MEMBER reverseScrollDirection NOTIFY reverseScrollDirectionChanged)
     Q_PROPERTY(bool swapFaceButtons MEMBER swapFaceButtons NOTIFY swapFaceButtonsChanged)
     Q_PROPERTY(bool keepAwake MEMBER keepAwake NOTIFY keepAwakeChanged)
+    Q_PROPERTY(ClipboardSyncMode clipboardSync MEMBER clipboardSync NOTIFY clipboardSyncChanged)
+    Q_PROPERTY(bool clipboardFiles MEMBER clipboardFiles NOTIFY clipboardFilesChanged)
+    Q_PROPERTY(bool mapMacShortcuts MEMBER mapMacShortcuts NOTIFY mapMacShortcutsChanged)
     Q_PROPERTY(CaptureSysKeysMode captureSysKeysMode MEMBER captureSysKeysMode NOTIFY captureSysKeysModeChanged)
     Q_PROPERTY(Language language MEMBER language NOTIFY languageChanged);
 
@@ -210,6 +223,9 @@ public:
     bool reverseScrollDirection;
     bool swapFaceButtons;
     bool keepAwake;
+    ClipboardSyncMode clipboardSync;
+    bool clipboardFiles;
+    bool mapMacShortcuts;
     int packetSize;
     AudioConfig audioConfig;
     VideoCodecConfig videoCodecConfig;
@@ -258,6 +274,9 @@ signals:
     void swapFaceButtonsChanged();
     void captureSysKeysModeChanged();
     void keepAwakeChanged();
+    void clipboardSyncChanged();
+    void clipboardFilesChanged();
+    void mapMacShortcutsChanged();
     void languageChanged();
     void rendererSelectionChanged();
 

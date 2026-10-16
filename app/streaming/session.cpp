@@ -15,6 +15,11 @@
 #include "video/slvid.h"
 #endif
 
+#ifdef HAVE_CLIPBOARD_SYNC
+#include "clipboard/clipboardsession.h"
+#include "clipboard/protocol.h"
+#endif
+
 #ifdef Q_OS_WIN32
 // Scaling the icon down on Win32 looks dreadful, so render at lower res
 #define ICON_SIZE 32
@@ -576,6 +581,7 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
       m_QtWindow(nullptr),
       m_UnexpectedTermination(true), // Failure prior to streaming is unexpected
       m_InputHandler(nullptr),
+      m_Clipboard(nullptr),
       m_MouseEmulationRefCount(0),
       m_FlushingWindowEventsRef(0),
       m_ShouldExit(false),
@@ -1716,6 +1722,79 @@ bool Session::startConnectionAsync()
     return true;
 }
 
+void Session::dispatchInputEvent(const SDL_Event& event)
+{
+    SDL_Event copy = event;
+
+    switch (copy.type) {
+    case SDL_KEYUP:
+    case SDL_KEYDOWN:
+        m_InputHandler->handleKeyEvent(&copy.key);
+        break;
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_MOUSEBUTTONUP:
+        m_InputHandler->handleMouseButtonEvent(&copy.button);
+        break;
+    case SDL_MOUSEWHEEL:
+        m_InputHandler->handleMouseWheelEvent(&copy.wheel);
+        break;
+    }
+}
+
+void Session::startClipboard()
+{
+#ifdef HAVE_CLIPBOARD_SYNC
+    if (m_Preferences->clipboardSync == StreamingPreferences::CS_DISABLED) {
+        return;
+    }
+    if (!(LiGetHostFeatureFlags() & Clipboard::k_HostFeatureClipboard)) {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Host does not support clipboard sync");
+        return;
+    }
+
+    ClipboardSession::Options options;
+    options.hostToClient = m_Preferences->clipboardSync == StreamingPreferences::CS_HOST_TO_CLIENT ||
+                           m_Preferences->clipboardSync == StreamingPreferences::CS_BIDIRECTIONAL;
+    options.clientToHost = m_Preferences->clipboardSync == StreamingPreferences::CS_CLIENT_TO_HOST ||
+                           m_Preferences->clipboardSync == StreamingPreferences::CS_BIDIRECTIONAL;
+    options.files = m_Preferences->clipboardFiles;
+    options.mapMacShortcuts = m_InputHandler->isShortcutMappingEnabled();
+
+    ClipboardSession::Callbacks callbacks;
+    callbacks.replayEvent = [this](const SDL_Event& event) {
+        dispatchInputEvent(event);
+    };
+    callbacks.consumeHeldCommand = [this] {
+        m_InputHandler->consumeHeldCommand();
+    };
+
+    m_Clipboard = new ClipboardSession(m_Computer, options, callbacks);
+
+    // The window may already have focus, in which case no focus event follows
+    m_Clipboard->focusChanged((SDL_GetWindowFlags(m_Window) & SDL_WINDOW_INPUT_FOCUS) != 0);
+#endif
+}
+
+void Session::stopClipboard()
+{
+#ifdef HAVE_CLIPBOARD_SYNC
+    delete m_Clipboard;
+    m_Clipboard = nullptr;
+#endif
+}
+
+void Session::bringHostClipboard()
+{
+#ifdef HAVE_CLIPBOARD_SYNC
+    if (m_Clipboard != nullptr) {
+        m_Clipboard->bringHostClipboard();
+    }
+    else {
+        Clipboard::showNotice("Clipboard sync is not available for this host");
+    }
+#endif
+}
+
 void Session::flushWindowEvents()
 {
     // Pump events to ensure all pending OS events are posted
@@ -1957,6 +2036,8 @@ void Session::exec()
     // Toggle the stats overlay if requested by the user
     m_OverlayManager.setOverlayState(Overlay::OverlayDebug, m_Preferences->showPerformanceOverlay);
 
+    startClipboard();
+
     // Switch to async logging mode when we enter the SDL loop
     StreamUtils::enterAsyncLoggingMode();
 
@@ -1964,6 +2045,15 @@ void Session::exec()
     // because we want to suspend all Qt processing until the stream is over.
     SDL_Event event;
     for (;;) {
+        // A paste held for the clipboard barrier shortens the wait to its deadline
+        int waitTimeoutMs = 1000;
+#ifdef HAVE_CLIPBOARD_SYNC
+        if (m_Clipboard != nullptr) {
+            waitTimeoutMs = m_Clipboard->tick(waitTimeoutMs);
+        }
+#endif
+        Q_UNUSED(waitTimeoutMs);
+
 #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
         // SDL 2.0.18 has a proper wait event implementation that uses platform
         // support to block on events rather than polling on Windows, macOS, X11,
@@ -1974,7 +2064,7 @@ void Session::exec()
         // NB: This behavior was introduced in SDL 2.0.16, but had a few critical
         // issues that could cause indefinite timeouts, delayed joystick detection,
         // and other problems.
-        if (!SDL_WaitEventTimeout(&event, 1000)) {
+        if (!SDL_WaitEventTimeout(&event, waitTimeoutMs)) {
             presence.runCallbacks();
             continue;
         }
@@ -2036,6 +2126,16 @@ void Session::exec()
                 m_InputHandler->setAdaptiveTriggers((uint16_t)(uintptr_t)event.user.data1,
                                                     (DualSenseOutputReport *)event.user.data2);
                 break;
+#ifdef HAVE_CLIPBOARD_SYNC
+            case SDL_CODE_CLIPBOARD:
+                if (m_Clipboard != nullptr) {
+                    m_Clipboard->handleNotification(event.user.data1);
+                }
+                else {
+                    delete static_cast<Clipboard::SdlNotification*>(event.user.data1);
+                }
+                break;
+#endif
             default:
                 SDL_assert(false);
             }
@@ -2048,12 +2148,22 @@ void Session::exec()
                 if (m_Preferences->muteOnFocusLoss) {
                     m_AudioMuted = true;
                 }
+#ifdef HAVE_CLIPBOARD_SYNC
+                if (m_Clipboard != nullptr) {
+                    m_Clipboard->focusChanged(false);
+                }
+#endif
                 m_InputHandler->notifyFocusLost();
                 break;
             case SDL_WINDOWEVENT_FOCUS_GAINED:
                 if (m_Preferences->muteOnFocusLoss) {
                     m_AudioMuted = false;
                 }
+#ifdef HAVE_CLIPBOARD_SYNC
+                if (m_Clipboard != nullptr) {
+                    m_Clipboard->focusChanged(true);
+                }
+#endif
                 m_InputHandler->notifyFocusGained();
                 break;
             case SDL_WINDOWEVENT_LEAVE:
@@ -2247,19 +2357,22 @@ void Session::exec()
 
         case SDL_KEYUP:
         case SDL_KEYDOWN:
-            presence.runCallbacks();
-            m_InputHandler->handleKeyEvent(&event.key);
-            break;
         case SDL_MOUSEBUTTONDOWN:
         case SDL_MOUSEBUTTONUP:
-            presence.runCallbacks();
-            m_InputHandler->handleMouseButtonEvent(&event.button);
+        case SDL_MOUSEWHEEL:
+            if (event.type != SDL_MOUSEWHEEL) {
+                presence.runCallbacks();
+            }
+#ifdef HAVE_CLIPBOARD_SYNC
+            // A paste waiting for the host to take the clipboard holds the input behind it
+            if (m_Clipboard != nullptr && m_Clipboard->filterInput(event)) {
+                break;
+            }
+#endif
+            dispatchInputEvent(event);
             break;
         case SDL_MOUSEMOTION:
             m_InputHandler->handleMouseMotionEvent(&event.motion);
-            break;
-        case SDL_MOUSEWHEEL:
-            m_InputHandler->handleMouseWheelEvent(&event.wheel);
             break;
         case SDL_CONTROLLERAXISMOTION:
             m_InputHandler->handleControllerAxisEvent(&event.caxis);
@@ -2319,6 +2432,9 @@ DispatchDeferredCleanup:
     if (QGuiApplication::platformName() == "eglfs") {
         QGuiApplication::restoreOverrideCursor();
     }
+
+    // Held input may still be replayed while clipboard sync stops, so it goes first
+    stopClipboard();
 
     // Raise any keys that are still down
     m_InputHandler->raiseAllKeys();
