@@ -50,6 +50,7 @@
 #include "gui/appmodel.h"
 #include "backend/autoupdatechecker.h"
 #include "backend/computermanager.h"
+#include "backend/streamprocessmanager.h"
 #include "backend/systemproperties.h"
 #include "streaming/session.h"
 #include "settings/streamingpreferences.h"
@@ -954,6 +955,15 @@ int main(int argc, char *argv[])
                                                       [](QQmlEngine* qmlEngine, QJSEngine*) -> QObject* {
                                                           return new SdlGamepadKeyNavigation(StreamingPreferences::get(qmlEngine));
                                                       });
+    qmlRegisterSingletonType<StreamProcessManager>("StreamProcessManager", 1, 0,
+                                                   "StreamProcessManager",
+                                                   [](QQmlEngine*, QJSEngine*) -> QObject* {
+                                                       // The engine deletes singletons it owns, but the
+                                                       // models and macOS launch callbacks use this one too
+                                                       StreamProcessManager* manager = StreamProcessManager::get();
+                                                       QQmlEngine::setObjectOwnership(manager, QQmlEngine::CppOwnership);
+                                                       return manager;
+                                                   });
     qmlRegisterSingletonType<StreamingPreferences>("StreamingPreferences", 1, 0,
                                                    "StreamingPreferences",
                                                    [](QQmlEngine* qmlEngine, QJSEngine*) -> QObject* {
@@ -995,6 +1005,9 @@ int main(int argc, char *argv[])
         {
             initialView = "qrc:/gui/CliStartStreamSegue.qml";
             StreamingPreferences* preferences = StreamingPreferences::get();
+
+            // The command line changes these preferences for this stream only
+            preferences->disableSaving();
             StreamCommandLineParser streamParser;
             streamParser.parse(app.arguments(), preferences);
             QString host    = streamParser.getHost();

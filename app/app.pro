@@ -171,6 +171,8 @@ SOURCES += \
     cli/pair.cpp \
     main.cpp \
     backend/computerseeker.cpp \
+    backend/streamprocessmanager.cpp \
+    backend/streamregistry.cpp \
     backend/identitymanager.cpp \
     backend/nvcomputer.cpp \
     backend/nvhttp.cpp \
@@ -215,6 +217,9 @@ HEADERS += \
     settings/mappingfetcher.h \
     utils.h \
     backend/computerseeker.h \
+    backend/hostsavetracker.h \
+    backend/streamprocessmanager.h \
+    backend/streamregistry.h \
     backend/identitymanager.h \
     backend/nvcomputer.h \
     backend/nvhttp.h \
@@ -242,6 +247,10 @@ HEADERS += \
     gui/sdlgamepadkeynavigation.h \
     streaming/video/overlaymanager.h \
     backend/systemproperties.h
+
+macx {
+    SOURCES += backend/streamprocessmanager_mac.mm
+}
 
 # Platform-specific renderers and decoders
 ffmpeg {

@@ -1,4 +1,6 @@
 #include "computermodel.h"
+#include "backend/streamprocessmanager.h"
+#include "settings/streamingpreferences.h"
 
 #include <QThreadPool>
 
@@ -42,6 +44,8 @@ QVariant ComputerModel::data(const QModelIndex& index, int role) const
         return computer->state == NvComputer::CS_UNKNOWN;
     case ServerSupportedRole:
         return computer->isSupportedServerVersion;
+    case UuidRole:
+        return computer->uuid;
     case DetailsRole: {
         QString state, pairState;
 
@@ -110,6 +114,7 @@ QHash<int, QByteArray> ComputerModel::roleNames() const
     names[StatusUnknownRole] = "statusUnknown";
     names[ServerSupportedRole] = "serverSupported";
     names[DetailsRole] = "details";
+    names[UuidRole] = "uuid";
 
     return names;
 }
@@ -140,13 +145,64 @@ void ComputerModel::deleteComputer(int computerIndex)
 
     beginRemoveRows(QModelIndex(), computerIndex, computerIndex);
 
+    // Read the UUID before deleteHost(), which deletes the computer on another thread
+    QString uuid;
+    {
+        QReadLocker lock(&m_Computers[computerIndex]->lock);
+        uuid = m_Computers[computerIndex]->uuid;
+    }
+
     // m_Computer[computerIndex] will be deleted by this call
     m_ComputerManager->deleteHost(m_Computers[computerIndex]);
+
+    StreamingPreferences::removeHostOverrides(uuid);
 
     // Remove the now invalid item
     m_Computers.removeAt(computerIndex);
 
     endRemoveRows();
+}
+
+bool ComputerModel::showOpenStream(int computerIndex)
+{
+    Q_ASSERT(computerIndex < m_Computers.count());
+
+    NvComputer* computer = m_Computers[computerIndex];
+    QString uuid, name;
+    {
+        QReadLocker lock(&computer->lock);
+        uuid = computer->uuid;
+        name = computer->name;
+    }
+
+    return StreamProcessManager::get()->showOpenStream(uuid, name, std::nullopt);
+}
+
+bool ComputerModel::streamDefaultApp(int computerIndex)
+{
+    Q_ASSERT(computerIndex < m_Computers.count());
+
+    NvComputer* computer = m_Computers[computerIndex];
+    QString uuid, name, appName;
+    bool nameIsUnique;
+    {
+        QReadLocker lock(&computer->lock);
+        int appIndex = NvApp::defaultAppIndex(computer->appList);
+        if (appIndex < 0) {
+            return false;
+        }
+
+        uuid = computer->uuid;
+        name = computer->name;
+        appName = computer->appList[appIndex].name;
+
+        // The stream process finds the app by its title
+        nameIsUnique = NvApp::indexForName(computer->appList, appName) == appIndex;
+    }
+
+    // The manager blocks briefly, so it must not run under the computer's lock
+    StreamProcessManager::get()->streamApp(m_ComputerManager, uuid, name, appName, nameIsUnique);
+    return true;
 }
 
 class DeferredWakeHostTask : public QRunnable

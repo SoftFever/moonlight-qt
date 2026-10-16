@@ -3,6 +3,7 @@
 #include "nvcomputer.h"
 #include "settings/streamingpreferences.h"
 #include "settings/compatfetcher.h"
+#include "hostsavetracker.h"
 
 #include <qmdnsengine/server.h>
 #include <qmdnsengine/cache.h>
@@ -244,6 +245,11 @@ public:
 
     void clientSideAttributeUpdated(NvComputer* computer);
 
+    // Returns true once every host change made before the call has been written to QSettings,
+    // so another Moonlight process started next reads the same hosts. Returns false if that
+    // does not happen within timeoutMs.
+    bool waitForHostsSaved(int timeoutMs = 5000);
+
 signals:
     void computerStateChanged(NvComputer* computer);
 
@@ -283,4 +289,5 @@ private:
     QMutex m_DelayedFlushMutex; // Lock ordering: Must never be acquired while holding NvComputer lock
     QWaitCondition m_DelayedFlushCondition;
     bool m_NeedsDelayedFlush;
+    HostSaveTracker m_HostSaveTracker;
 };

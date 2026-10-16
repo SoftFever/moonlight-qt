@@ -17,6 +17,40 @@ NvApp::NvApp(QSettings& settings)
     directLaunch = settings.value(SER_DIRECTLAUNCH).toBool();
 }
 
+int NvApp::defaultAppIndex(const QVector<NvApp>& apps)
+{
+    for (int i = 0; i < apps.count(); i++) {
+        if (apps[i].directLaunch && !apps[i].hidden) {
+            return i;
+        }
+    }
+
+    for (int i = 0; i < apps.count(); i++) {
+        if (!apps[i].hidden && apps[i].name.compare("Desktop", Qt::CaseInsensitive) == 0) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+int NvApp::indexForName(const QVector<NvApp>& apps, const QString& name)
+{
+    for (int i = 0; i < apps.count(); i++) {
+        if (apps[i].name == name) {
+            return i;
+        }
+    }
+
+    for (int i = 0; i < apps.count(); i++) {
+        if (apps[i].name.compare(name, Qt::CaseInsensitive) == 0) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
 void NvApp::serialize(QSettings& settings) const
 {
     settings.setValue(SER_APPNAME, name);

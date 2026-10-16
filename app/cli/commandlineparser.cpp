@@ -523,6 +523,44 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     m_AppName = parser.positionalArguments().at(2);
 }
 
+QStringList StreamCommandLineParser::toArguments(const StreamingPreferences& preferences) const
+{
+    QStringList arguments;
+
+    auto toggle = [&arguments](const QString& name, bool enabled) {
+        arguments.append(enabled ? "--" + name : "--no-" + name);
+    };
+
+    // A value with no choice name (such as a corrupt saved setting) is left out, since the
+    // stream command would reject it. The stream then uses its own value for that setting.
+    auto choice = [&arguments](const QString& name, const QString& value) {
+        if (!value.isEmpty()) {
+            arguments.append({ "--" + name, value });
+        }
+    };
+
+    arguments.append({ "--resolution", QString("%1x%2").arg(preferences.width).arg(preferences.height) });
+    arguments.append({ "--fps", QString::number(preferences.fps) });
+    arguments.append({ "--bitrate", QString::number(preferences.bitrateKbps) });
+    choice("display-mode", m_WindowModeMap.key(preferences.windowMode));
+    toggle("vsync", preferences.enableVsync);
+    toggle("frame-pacing", preferences.framePacing);
+    toggle("hdr", preferences.enableHdr);
+    choice("audio-config", m_AudioConfigMap.key(preferences.audioConfig));
+    toggle("audio-on-host", preferences.playAudioOnHost);
+    toggle("mute-on-focus-loss", preferences.muteOnFocusLoss);
+    toggle("game-optimization", preferences.gameOptimizations);
+    toggle("quit-after", preferences.quitAppAfter);
+    toggle("absolute-mouse", preferences.absoluteMouseMode);
+    choice("capture-system-keys", m_CaptureSysKeysModeMap.key(preferences.captureSysKeysMode));
+    choice("video-decoder", m_VideoDecoderMap.key(preferences.videoDecoderSelection));
+    choice("video-codec", m_VideoCodecMap.key(preferences.videoCodecConfig));
+    toggle("yuv444", preferences.enableYUV444);
+    toggle("performance-overlay", preferences.showPerformanceOverlay);
+
+    return arguments;
+}
+
 QString StreamCommandLineParser::getHost() const
 {
     return m_Host;

@@ -9,8 +9,15 @@ import SdlGamepadKeyNavigation 1.0
 import SystemProperties 1.0
 
 Flickable {
+    // The preferences this page edits: the global ones, or one host's (see hostMode)
+    property var prefs: StreamingPreferences
+    property string hostName
+
+    // Host mode edits only the settings a host can override, and hides the rest
+    readonly property bool hostMode: prefs.hostUuid !== ""
+
     id: settingsPage
-    objectName: qsTr("Settings")
+    objectName: hostMode ? qsTr("Settings for %1").arg(hostName) : qsTr("Settings")
 
     signal languageChanged()
 
@@ -84,13 +91,13 @@ Flickable {
         SdlGamepadKeyNavigation.setUiNavMode(false)
 
         // Save the prefs so the Session can observe the changes
-        StreamingPreferences.save()
+        prefs.save()
     }
 
     Component.onDestruction: {
         // Also save preferences on destruction, since we won't get a
         // deactivating callback if the user just closes Moonlight
-        StreamingPreferences.save()
+        prefs.save()
     }
 
     Column {
@@ -98,6 +105,35 @@ Flickable {
         id: settingsColumn1
         width: settingsPage.width / 2
         spacing: 15
+
+        GroupBox {
+            id: hostModeGroupBox
+            visible: hostMode
+            width: (parent.width - (parent.leftPadding + parent.rightPadding))
+            padding: 12
+            title: "<font color=\"skyblue\">" + qsTr("Settings for %1").arg(hostName) + "</font>"
+            font.pointSize: 12
+
+            Column {
+                anchors.fill: parent
+                spacing: 5
+
+                Label {
+                    width: parent.width
+                    text: qsTr("These settings apply only to %1. Settings you leave unchanged follow the global settings.").arg(hostName)
+                    font.pointSize: 9
+                    wrapMode: Text.Wrap
+                }
+
+                Button {
+                    text: qsTr("Reset to Global Settings")
+                    onClicked: {
+                        prefs.resetToGlobal()
+                        stackView.pop()
+                    }
+                }
+            }
+        }
 
         GroupBox {
             id: basicSettingsGroupBox
@@ -199,8 +235,8 @@ Flickable {
 
                             // load the saved width/height, and iterate through the ComboBox until a match is found
                             // and set it to that index.
-                            var saved_width = StreamingPreferences.width
-                            var saved_height = StreamingPreferences.height
+                            var saved_width = prefs.width
+                            var saved_height = prefs.height
                             var index_set = false
                             for (var i = 0; i < resolutionListModel.count; i++) {
                                 var el_width = parseInt(resolutionListModel.get(i).video_width);
@@ -216,9 +252,9 @@ Flickable {
                             if (!index_set) {
                                 // We did not find a match. This must be a custom resolution.
                                 resolutionListModel.append({
-                                                               "text": qsTr("Custom")+" ("+StreamingPreferences.width+"x"+StreamingPreferences.height+")",
-                                                               "video_width": ""+StreamingPreferences.width,
-                                                               "video_height": ""+StreamingPreferences.height,
+                                                               "text": qsTr("Custom")+" ("+prefs.width+"x"+prefs.height+")",
+                                                               "video_width": ""+prefs.width,
+                                                               "video_height": ""+prefs.height,
                                                                "is_custom": true
                                                            })
                                 currentIndex = resolutionListModel.count - 1
@@ -277,16 +313,16 @@ Flickable {
                             var selectedHeight = parseInt(resolutionListModel.get(currentIndex).video_height)
 
                             // Only modify the bitrate if the values actually changed
-                            if (StreamingPreferences.width !== selectedWidth || StreamingPreferences.height !== selectedHeight) {
-                                StreamingPreferences.width = selectedWidth
-                                StreamingPreferences.height = selectedHeight
+                            if (prefs.width !== selectedWidth || prefs.height !== selectedHeight) {
+                                prefs.width = selectedWidth
+                                prefs.height = selectedHeight
 
-                                if (StreamingPreferences.autoAdjustBitrate) {
-                                    StreamingPreferences.bitrateKbps = StreamingPreferences.getDefaultBitrate(StreamingPreferences.width,
-                                                                                                              StreamingPreferences.height,
-                                                                                                              StreamingPreferences.fps,
-                                                                                                              StreamingPreferences.enableYUV444);
-                                    slider.value = StreamingPreferences.bitrateKbps
+                                if (prefs.autoAdjustBitrate) {
+                                    prefs.bitrateKbps = StreamingPreferences.getDefaultBitrate(prefs.width,
+                                                                                                              prefs.height,
+                                                                                                              prefs.fps,
+                                                                                                              prefs.enableYUV444);
+                                    slider.value = prefs.bitrateKbps
                                 }
                             }
 
@@ -446,15 +482,15 @@ Flickable {
                         function updateBitrateForSelection() {
                             // Only modify the bitrate if the values actually changed
                             var selectedFps = parseInt(model.get(fpsComboBox.currentIndex).video_fps)
-                            if (StreamingPreferences.fps !== selectedFps) {
-                                StreamingPreferences.fps = selectedFps
+                            if (prefs.fps !== selectedFps) {
+                                prefs.fps = selectedFps
 
-                                if (StreamingPreferences.autoAdjustBitrate) {
-                                    StreamingPreferences.bitrateKbps = StreamingPreferences.getDefaultBitrate(StreamingPreferences.width,
-                                                                                                              StreamingPreferences.height,
-                                                                                                              StreamingPreferences.fps,
-                                                                                                              StreamingPreferences.enableYUV444);
-                                    slider.value = StreamingPreferences.bitrateKbps
+                                if (prefs.autoAdjustBitrate) {
+                                    prefs.bitrateKbps = StreamingPreferences.getDefaultBitrate(prefs.width,
+                                                                                                              prefs.height,
+                                                                                                              prefs.fps,
+                                                                                                              prefs.enableYUV444);
+                                    slider.value = prefs.bitrateKbps
                                 }
                             }
 
@@ -604,7 +640,7 @@ Flickable {
                                 addRefreshRateOrdered(fpsListModel, refreshRate, qsTr("%1 FPS").arg(refreshRate), false)
                             }
 
-                            var saved_fps = StreamingPreferences.fps
+                            var saved_fps = prefs.fps
                             var found = false
                             for (var i = 0; i < model.count; i++) {
                                 var el_fps = parseInt(model.get(i).video_fps);
@@ -689,22 +725,22 @@ Flickable {
                     Slider {
                         id: slider
 
-                        value: StreamingPreferences.bitrateKbps
+                        value: prefs.bitrateKbps
 
                         stepSize: 500
                         from : 500
-                        to: StreamingPreferences.unlockBitrate ? 500000 : 150000
+                        to: prefs.unlockBitrate ? 500000 : 150000
 
                         snapMode: "SnapOnRelease"
                         width: Math.min(bitrateDesc.implicitWidth, parent.width - (resetBitrateButton.visible ? resetBitrateButton.width + parent.spacing : 0))
 
                         onValueChanged: {
                             bitrateTitle.text = qsTr("Video bitrate: %1 Mbps").arg(value / 1000.0)
-                            StreamingPreferences.bitrateKbps = value
+                            prefs.bitrateKbps = value
                         }
 
                         onMoved: {
-                            StreamingPreferences.autoAdjustBitrate = false
+                            prefs.autoAdjustBitrate = false
                         }
 
                         Component.onCompleted: {
@@ -715,12 +751,12 @@ Flickable {
 
                     Button {
                         id: resetBitrateButton
-                        text: qsTr("Use Default (%1 Mbps)").arg(StreamingPreferences.getDefaultBitrate(StreamingPreferences.width, StreamingPreferences.height, StreamingPreferences.fps, StreamingPreferences.enableYUV444) / 1000.0)
-                        visible: StreamingPreferences.bitrateKbps !== StreamingPreferences.getDefaultBitrate(StreamingPreferences.width, StreamingPreferences.height, StreamingPreferences.fps, StreamingPreferences.enableYUV444)
+                        text: qsTr("Use Default (%1 Mbps)").arg(StreamingPreferences.getDefaultBitrate(prefs.width, prefs.height, prefs.fps, prefs.enableYUV444) / 1000.0)
+                        visible: prefs.bitrateKbps !== StreamingPreferences.getDefaultBitrate(prefs.width, prefs.height, prefs.fps, prefs.enableYUV444)
                         onClicked: {
-                            var defaultBitrate = StreamingPreferences.getDefaultBitrate(StreamingPreferences.width, StreamingPreferences.height, StreamingPreferences.fps, StreamingPreferences.enableYUV444)
-                            StreamingPreferences.bitrateKbps = defaultBitrate
-                            StreamingPreferences.autoAdjustBitrate = true
+                            var defaultBitrate = StreamingPreferences.getDefaultBitrate(prefs.width, prefs.height, prefs.fps, prefs.enableYUV444)
+                            prefs.bitrateKbps = defaultBitrate
+                            prefs.autoAdjustBitrate = true
                             slider.value = defaultBitrate
                         }
                     }
@@ -780,7 +816,7 @@ Flickable {
                         currentIndex = 0
 
                         // Set the current value based on the saved preferences
-                        var savedWm = StreamingPreferences.windowMode
+                        var savedWm = prefs.windowMode
                         for (var i = 0; i < model.count; i++) {
                              var thisWm = model.get(i).val;
                              if (savedWm === thisWm) {
@@ -803,7 +839,7 @@ Flickable {
                     hoverEnabled: true
                     textRole: "text"
                     onActivated: {
-                        StreamingPreferences.windowMode = model.get(currentIndex).val
+                        prefs.windowMode = model.get(currentIndex).val
                     }
 
                     ToolTip.delay: 1000
@@ -821,9 +857,9 @@ Flickable {
                         hoverEnabled: true
                         text: qsTr("V-Sync")
                         font.pointSize:  12
-                        checked: StreamingPreferences.enableVsync
+                        checked: prefs.enableVsync
                         onCheckedChanged: {
-                            StreamingPreferences.enableVsync = checked
+                            prefs.enableVsync = checked
                         }
 
                         ToolTip.delay: 1000
@@ -837,10 +873,10 @@ Flickable {
                         hoverEnabled: true
                         text: qsTr("Frame pacing")
                         font.pointSize:  12
-                        enabled: StreamingPreferences.enableVsync
-                        checked: StreamingPreferences.enableVsync && StreamingPreferences.framePacing
+                        enabled: prefs.enableVsync
+                        checked: prefs.enableVsync && prefs.framePacing
                         onCheckedChanged: {
-                            StreamingPreferences.framePacing = checked
+                            prefs.framePacing = checked
                         }
                         ToolTip.delay: 1000
                         ToolTip.timeout: 5000
@@ -856,12 +892,12 @@ Flickable {
                     font.pointSize: 12
 
                     enabled: SystemProperties.supportsHdr
-                    checked: enabled && StreamingPreferences.enableHdr
+                    checked: enabled && prefs.enableHdr
                     onCheckedChanged: {
-                        StreamingPreferences.enableHdr = checked
+                        prefs.enableHdr = checked
                     }
 
-                    // Updating StreamingPreferences.videoCodecConfig is handled above
+                    // Updating prefs.videoCodecConfig is handled above
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
@@ -897,7 +933,7 @@ Flickable {
                 AutoResizingComboBox {
                     // ignore setting the index at first, and actually set it when the component is loaded
                     Component.onCompleted: {
-                        var saved_audio = StreamingPreferences.audioConfig
+                        var saved_audio = prefs.audioConfig
                         currentIndex = 0
                         for (var i = 0; i < audioListModel.count; i++) {
                             var el_audio = audioListModel.get(i).val;
@@ -928,7 +964,7 @@ Flickable {
                     }
                     // ::onActivated must be used, as it only listens for when the index is changed by a human
                     onActivated : {
-                        StreamingPreferences.audioConfig = audioListModel.get(currentIndex).val
+                        prefs.audioConfig = audioListModel.get(currentIndex).val
                     }
                 }
 
@@ -938,9 +974,9 @@ Flickable {
                     width: parent.width
                     text: qsTr("Mute host PC speakers while streaming")
                     font.pointSize: 12
-                    checked: !StreamingPreferences.playAudioOnHost
+                    checked: !prefs.playAudioOnHost
                     onCheckedChanged: {
-                        StreamingPreferences.playAudioOnHost = !checked
+                        prefs.playAudioOnHost = !checked
                     }
 
                     ToolTip.delay: 1000
@@ -955,9 +991,9 @@ Flickable {
                     text: qsTr("Mute audio stream when Moonlight is not the active window")
                     font.pointSize: 12
                     visible: SystemProperties.hasDesktopEnvironment
-                    checked: StreamingPreferences.muteOnFocusLoss
+                    checked: prefs.muteOnFocusLoss
                     onCheckedChanged: {
-                        StreamingPreferences.muteOnFocusLoss = checked
+                        prefs.muteOnFocusLoss = checked
                     }
 
                     ToolTip.delay: 1000
@@ -984,9 +1020,9 @@ Flickable {
                     width: parent.width
                     text: qsTr("Optimize game settings for streaming")
                     font.pointSize:  12
-                    checked: StreamingPreferences.gameOptimizations
+                    checked: prefs.gameOptimizations
                     onCheckedChanged: {
-                        StreamingPreferences.gameOptimizations = checked
+                        prefs.gameOptimizations = checked
                     }
                 }
 
@@ -995,9 +1031,9 @@ Flickable {
                     width: parent.width
                     text: qsTr("Quit app on host PC after ending stream")
                     font.pointSize: 12
-                    checked: StreamingPreferences.quitAppAfter
+                    checked: prefs.quitAppAfter
                     onCheckedChanged: {
-                        StreamingPreferences.quitAppAfter = checked
+                        prefs.quitAppAfter = checked
                     }
 
                     ToolTip.delay: 1000
@@ -1010,6 +1046,7 @@ Flickable {
 
         GroupBox {
             id: uiSettingsGroupBox
+            visible: !hostMode
             width: (parent.width - (parent.leftPadding + parent.rightPadding))
             padding: 12
             title: "<font color=\"skyblue\">" + qsTr("UI Settings") + "</font>"
@@ -1334,9 +1371,9 @@ Flickable {
                     width: parent.width
                     text: qsTr("Optimize mouse for remote desktop instead of games")
                     font.pointSize:  12
-                    checked: StreamingPreferences.absoluteMouseMode
+                    checked: prefs.absoluteMouseMode
                     onCheckedChanged: {
-                        StreamingPreferences.absoluteMouseMode = checked
+                        prefs.absoluteMouseMode = checked
                     }
 
                     ToolTip.delay: 1000
@@ -1357,7 +1394,7 @@ Flickable {
                         text: qsTr("Capture system keyboard shortcuts")
                         font.pointSize: 12
                         enabled: SystemProperties.hasDesktopEnvironment
-                        checked: StreamingPreferences.captureSysKeysMode !== StreamingPreferences.CSK_OFF || !SystemProperties.hasDesktopEnvironment
+                        checked: prefs.captureSysKeysMode !== StreamingPreferences.CSK_OFF || !SystemProperties.hasDesktopEnvironment
 
                         ToolTip.delay: 1000
                         ToolTip.timeout: 10000
@@ -1374,7 +1411,7 @@ Flickable {
                                 return
                             }
 
-                            var saved_syskeysmode = StreamingPreferences.captureSysKeysMode
+                            var saved_syskeysmode = prefs.captureSysKeysMode
                             currentIndex = 0
                             for (var i = 0; i < captureSysKeysModeListModel.count; i++) {
                                 var el_syskeysmode = captureSysKeysModeListModel.get(i).val;
@@ -1403,10 +1440,10 @@ Flickable {
 
                         function updatePref() {
                             if (!enabled) {
-                                StreamingPreferences.captureSysKeysMode = StreamingPreferences.CSK_OFF
+                                prefs.captureSysKeysMode = StreamingPreferences.CSK_OFF
                             }
                             else {
-                                StreamingPreferences.captureSysKeysMode = captureSysKeysModeListModel.get(currentIndex).val
+                                prefs.captureSysKeysMode = captureSysKeysModeListModel.get(currentIndex).val
                             }
                         }
 
@@ -1424,6 +1461,7 @@ Flickable {
 
                 CheckBox {
                     id: absoluteTouchCheck
+                    visible: !hostMode
                     hoverEnabled: true
                     width: parent.width
                     text: qsTr("Use touchscreen as a virtual trackpad")
@@ -1441,6 +1479,7 @@ Flickable {
 
                 CheckBox {
                     id: swapMouseButtonsCheck
+                    visible: !hostMode
                     hoverEnabled: true
                     width: parent.width
                     text: qsTr("Swap left and right mouse buttons")
@@ -1453,6 +1492,7 @@ Flickable {
 
                 CheckBox {
                     id: reverseScrollButtonsCheck
+                    visible: !hostMode
                     hoverEnabled: true
                     width: parent.width
                     text: qsTr("Reverse mouse scrolling direction")
@@ -1467,6 +1507,7 @@ Flickable {
 
         GroupBox {
             id: gamepadSettingsGroupBox
+            visible: !hostMode
             width: (parent.width - (parent.leftPadding + parent.rightPadding))
             padding: 12
             title: "<font color=\"skyblue\">" + qsTr("Gamepad Settings") + "</font>"
@@ -1562,7 +1603,7 @@ Flickable {
                 AutoResizingComboBox {
                     // ignore setting the index at first, and actually set it when the component is loaded
                     Component.onCompleted: {
-                        var saved_vds = StreamingPreferences.videoDecoderSelection
+                        var saved_vds = prefs.videoDecoderSelection
                         currentIndex = 0
                         for (var i = 0; i < decoderListModel.count; i++) {
                             var el_vds = decoderListModel.get(i).val;
@@ -1594,7 +1635,7 @@ Flickable {
                     // ::onActivated must be used, as it only listens for when the index is changed by a human
                     onActivated: {
                         if (enabled) {
-                            StreamingPreferences.videoDecoderSelection = decoderListModel.get(currentIndex).val
+                            prefs.videoDecoderSelection = decoderListModel.get(currentIndex).val
                         }
                     }
                 }
@@ -1610,7 +1651,7 @@ Flickable {
                 AutoResizingComboBox {
                     // ignore setting the index at first, and actually set it when the component is loaded
                     Component.onCompleted: {
-                        var saved_vcc = StreamingPreferences.videoCodecConfig
+                        var saved_vcc = prefs.videoCodecConfig
 
                         // Default to Automatic (relevant if HDR is enabled,
                         // where we will match none of the codecs in the list)
@@ -1651,7 +1692,7 @@ Flickable {
                     // ::onActivated must be used, as it only listens for when the index is changed by a human
                     onActivated : {
                         if (enabled) {
-                            StreamingPreferences.videoCodecConfig = codecListModel.get(currentIndex).val
+                            prefs.videoCodecConfig = codecListModel.get(currentIndex).val
                         }
                     }
                 }
@@ -1662,7 +1703,7 @@ Flickable {
                     text: qsTr("Renderer")
                     font.pointSize: 12
                     wrapMode: Text.Wrap
-                    visible: SystemProperties.isDarwin
+                    visible: SystemProperties.isDarwin && !hostMode
                 }
 
                 AutoResizingComboBox {
@@ -1685,7 +1726,7 @@ Flickable {
                     }
 
                     id: rendererComboBox
-                    visible: SystemProperties.isDarwin
+                    visible: SystemProperties.isDarwin && !hostMode
                     textRole: "text"
                     model: ListModel {
                         id: rendererListModel
@@ -1718,17 +1759,17 @@ Flickable {
                     text: qsTr("Enable YUV 4:4:4")
                     font.pointSize: 12
 
-                    checked: StreamingPreferences.enableYUV444
+                    checked: prefs.enableYUV444
                     onCheckedChanged: {
                         // This is called on init, so only reset to default bitrate when checked state changes.
-                        if (StreamingPreferences.enableYUV444 != checked) {
-                            StreamingPreferences.enableYUV444 = checked
-                            if (StreamingPreferences.autoAdjustBitrate) {
-                                StreamingPreferences.bitrateKbps = StreamingPreferences.getDefaultBitrate(StreamingPreferences.width,
-                                                                                                          StreamingPreferences.height,
-                                                                                                          StreamingPreferences.fps,
-                                                                                                          StreamingPreferences.enableYUV444);
-                                slider.value = StreamingPreferences.bitrateKbps
+                        if (prefs.enableYUV444 != checked) {
+                            prefs.enableYUV444 = checked
+                            if (prefs.autoAdjustBitrate) {
+                                prefs.bitrateKbps = StreamingPreferences.getDefaultBitrate(prefs.width,
+                                                                                                          prefs.height,
+                                                                                                          prefs.fps,
+                                                                                                          prefs.enableYUV444);
+                                slider.value = prefs.bitrateKbps
                             }
                         }
                     }
@@ -1748,11 +1789,11 @@ Flickable {
                     text: qsTr("Unlock bitrate limit (Experimental)")
                     font.pointSize: 12
 
-                    checked: StreamingPreferences.unlockBitrate
+                    checked: prefs.unlockBitrate
                     onCheckedChanged: {
-                        StreamingPreferences.unlockBitrate = checked
-                        StreamingPreferences.bitrateKbps = Math.min(StreamingPreferences.bitrateKbps, slider.to)
-                        slider.value = StreamingPreferences.bitrateKbps
+                        prefs.unlockBitrate = checked
+                        prefs.bitrateKbps = Math.min(prefs.bitrateKbps, slider.to)
+                        slider.value = prefs.bitrateKbps
                     }
 
                     ToolTip.delay: 1000
@@ -1763,6 +1804,7 @@ Flickable {
 
                 CheckBox {
                     id: enableMdns
+                    visible: !hostMode
                     width: parent.width
                     text: qsTr("Automatically find PCs on the local network (Recommended)")
                     font.pointSize: 12
@@ -1784,6 +1826,7 @@ Flickable {
 
                 CheckBox {
                     id: detectNetworkBlocking
+                    visible: !hostMode
                     width: parent.width
                     text: qsTr("Automatically detect blocked connections (Recommended)")
                     font.pointSize: 12
@@ -1798,9 +1841,9 @@ Flickable {
                     width: parent.width
                     text: qsTr("Show performance stats while streaming")
                     font.pointSize: 12
-                    checked: StreamingPreferences.showPerformanceOverlay
+                    checked: prefs.showPerformanceOverlay
                     onCheckedChanged: {
-                        StreamingPreferences.showPerformanceOverlay = checked
+                        prefs.showPerformanceOverlay = checked
                     }
 
                     ToolTip.delay: 1000

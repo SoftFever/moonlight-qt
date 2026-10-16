@@ -1,4 +1,6 @@
 #include "appmodel.h"
+#include "backend/streamprocessmanager.h"
+#include "settings/streamingpreferences.h"
 
 AppModel::AppModel(QObject *parent)
     : QAbstractListModel(parent)
@@ -44,7 +46,37 @@ Session* AppModel::createSessionForApp(int appIndex)
     Q_ASSERT(appIndex < m_VisibleApps.count());
     NvApp app = m_VisibleApps.at(appIndex);
 
-    return new Session(m_Computer, app);
+    QString uuid;
+    {
+        QReadLocker lock(&m_Computer->lock);
+        uuid = m_Computer->uuid;
+    }
+
+    // In-process streams use the computer's own stream settings too
+    StreamingPreferences* preferences = new StreamingPreferences(uuid);
+    Session* session = new Session(m_Computer, app, preferences);
+    preferences->setParent(session);
+    return session;
+}
+
+void AppModel::streamApp(int appIndex)
+{
+    Q_ASSERT(appIndex < m_VisibleApps.count());
+    const NvApp& app = m_VisibleApps.at(appIndex);
+
+    QString uuid, name;
+    bool nameIsUnique;
+    {
+        QReadLocker lock(&m_Computer->lock);
+        uuid = m_Computer->uuid;
+        name = m_Computer->name;
+
+        // The stream process finds the app by its title
+        int resolvedIndex = NvApp::indexForName(m_Computer->appList, app.name);
+        nameIsUnique = resolvedIndex >= 0 && m_Computer->appList[resolvedIndex].id == app.id;
+    }
+
+    StreamProcessManager::get()->streamApp(m_ComputerManager, uuid, name, app.name, nameIsUnique);
 }
 
 int AppModel::getDirectLaunchAppIndex()

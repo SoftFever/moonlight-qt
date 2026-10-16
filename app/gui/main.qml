@@ -9,6 +9,7 @@ import AutoUpdateChecker 1.0
 import StreamingPreferences 1.0
 import SystemProperties 1.0
 import SdlGamepadKeyNavigation 1.0
+import StreamProcessManager 1.0
 
 ApplicationWindow {
     property bool pollingActive: false
@@ -49,6 +50,17 @@ ApplicationWindow {
         } else {
             window.showFullScreen()
         }
+
+        StreamProcessManager.streamAlreadyOpen.connect(function(computerName, openAppName) {
+            streamAlreadyOpenDialog.text = openAppName ?
+                        qsTr("%1 is already streaming %2 in another window.").arg(computerName).arg(openAppName) :
+                        qsTr("%1 is already open in another window.").arg(computerName)
+            streamAlreadyOpenDialog.open()
+        })
+        StreamProcessManager.launchFailed.connect(function(computerName, error) {
+            streamLaunchFailedDialog.text = qsTr("Unable to open a stream window for %1: %2").arg(computerName).arg(error)
+            streamLaunchFailedDialog.open()
+        })
 
         // Display any modal dialogs for configuration warnings
         if (runConfigChecks) {
@@ -219,8 +231,19 @@ ApplicationWindow {
 
     function navigateTo(url, objectType)
     {
+        if (url === "qrc:/gui/SettingsView.qml") {
+            // A host's settings page saves only what differs from the global settings, so it
+            // must be closed (and saved) before the global settings can change underneath it
+            var hostSettingsPage = stackView.find(function(item, index) {
+                return item instanceof SettingsView && item.hostMode
+            })
+            if (hostSettingsPage !== null) {
+                stackView.pop(stackView.get(hostSettingsPage.StackView.index - 1))
+            }
+        }
+
         var existingItem = stackView.find(function(item, index) {
-            return item instanceof objectType
+            return item instanceof objectType && !item.hostMode
         })
 
         if (existingItem !== null) {
@@ -426,7 +449,14 @@ ApplicationWindow {
 
                 iconSource:  "qrc:/res/settings.svg"
 
-                onClicked: navigateTo("qrc:/gui/SettingsView.qml", SettingsView)
+                onClicked: {
+                    // The shortcut and menu keys reach this even while the toolbar is hidden,
+                    // as it is while a stream starts. Settings stay closed then, so a stream
+                    // window cannot open (and save) them.
+                    if (toolBar.visible) {
+                        navigateTo("qrc:/gui/SettingsView.qml", SettingsView)
+                    }
+                }
 
                 Keys.onDownPressed: {
                     stackView.currentItem.forceActiveFocus(Qt.TabFocus)
@@ -478,6 +508,16 @@ ApplicationWindow {
         helpTextSeparator: "\n\n"
         helpText: qsTr("Click the Help button for information on how to map your gamepads.")
         helpUrl: "https://github.com/moonlight-stream/moonlight-docs/wiki/Gamepad-Mapping"
+    }
+
+    NavigableMessageDialog {
+        id: streamAlreadyOpenDialog
+        standardButtons: Dialog.Ok
+        imageSrc: "qrc:/res/baseline-help_outline-24px.svg"
+    }
+
+    ErrorMessageDialog {
+        id: streamLaunchFailedDialog
     }
 
     // This dialog appears when quitting via keyboard or gamepad button

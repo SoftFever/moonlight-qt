@@ -16,7 +16,8 @@ class ComputerModel : public QAbstractListModel
         WakeableRole,
         StatusUnknownRole,
         ServerSupportedRole,
-        DetailsRole
+        DetailsRole,
+        UuidRole,
     };
 
 public:
@@ -44,6 +45,14 @@ public:
     Q_INVOKABLE void renameComputer(int computerIndex, QString name);
 
     Q_INVOKABLE Session* createSessionForCurrentGame(int computerIndex);
+
+    // Brings forward the stream that is open for the computer, whatever its status, and
+    // returns true; returns false if no stream is open for it.
+    Q_INVOKABLE bool showOpenStream(int computerIndex);
+
+    // Opens the computer's Direct Launch app, or else its Desktop app, in a new stream
+    // window. Returns false if it has neither. Call showOpenStream() first.
+    Q_INVOKABLE bool streamDefaultApp(int computerIndex);
 
 signals:
     void pairingCompleted(QVariant error);

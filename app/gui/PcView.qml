@@ -181,6 +181,15 @@ CenteredGridView {
                     visible: model.online && model.paired
                 }
                 NavigableMenuItem {
+                    text: qsTr("Stream Settings")
+                    onTriggered: {
+                        stackView.push("qrc:/gui/SettingsView.qml", {
+                                           "prefs": StreamingPreferences.createForHost(model.uuid),
+                                           "hostName": model.name
+                                       })
+                    }
+                }
+                NavigableMenuItem {
                     text: qsTr("Wake PC")
                     onTriggered: computerModel.wakeComputer(index)
                     visible: !model.online && model.wakeable
@@ -220,6 +229,12 @@ CenteredGridView {
         }
 
         onClicked: {
+            // A computer whose stream window is open is brought forward, even before
+            // its status is known (as right after Moonlight starts) or while it is offline
+            if (SystemProperties.hasDesktopEnvironment && computerModel.showOpenStream(index)) {
+                return
+            }
+
             if (model.online) {
                 if (!model.serverSupported) {
                     errorDialog.text = qsTr("The version of GeForce Experience on %1 is not supported by this build of Moonlight. You must update Moonlight to stream from %1.").arg(model.name)
@@ -227,10 +242,13 @@ CenteredGridView {
                     errorDialog.open()
                 }
                 else if (model.paired) {
-                    // go to game view
-                    var component = Qt.createComponent("AppView.qml")
-                    var appView = component.createObject(stackView, {"computerIndex": index, "objectName": model.name})
-                    stackView.push(appView)
+                    // On a desktop, each computer's Direct Launch or Desktop app opens in its own
+                    // stream window and this view stays open. Otherwise, go to the game view.
+                    if (!SystemProperties.hasDesktopEnvironment || !computerModel.streamDefaultApp(index)) {
+                        var component = Qt.createComponent("AppView.qml")
+                        var appView = component.createObject(stackView, {"computerIndex": index, "objectName": model.name})
+                        stackView.push(appView)
+                    }
                 }
                 else {
                     var pin = computerModel.generatePinString()

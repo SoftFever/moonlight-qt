@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QSettings>
+#include <QVector>
 
 class NvApp
 {
@@ -32,6 +33,14 @@ public:
 
     void
     serialize(QSettings& settings) const;
+
+    // The app a computer opens when it is clicked: its first visible Direct Launch app,
+    // or else its first visible app titled "Desktop". Returns -1 if it has neither.
+    static int defaultAppIndex(const QVector<NvApp>& apps);
+
+    // The app a command line names: the first app with exactly that title, or else the
+    // first whose title matches ignoring case. Returns -1 if none matches.
+    static int indexForName(const QVector<NvApp>& apps, const QString& name);
 
     int id = 0;
     QString name;

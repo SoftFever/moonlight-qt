@@ -33,6 +33,16 @@ void ComputerSeeker::start(int timeout)
     }
 
     m_ComputerManager->startPolling();
+
+    // Polling may already be running (the window starts it when it becomes active), so the
+    // computer may have come online before we connected. That state change is not emitted
+    // again, so check the current state once the caller has connected to our signals.
+    QTimer::singleShot(0, this, [this] {
+        NvComputer* computer = findMatchingComputer();
+        if (computer && isOnline(computer)) {
+            onComputerUpdated(computer);
+        }
+    });
 }
 
 void ComputerSeeker::onComputerUpdated(NvComputer *computer)

@@ -11,10 +11,31 @@ class StreamingPreferences : public QObject
 public:
     static StreamingPreferences* get(QQmlEngine *qmlEngine = nullptr);
 
+    // Preferences for streaming from one host: the global preferences with that host's
+    // overrides applied. An empty hostUuid gives a standalone copy of the global preferences.
+    explicit StreamingPreferences(const QString& hostUuid, QObject* parent = nullptr);
+
+    // Creates host preferences for QML, which owns the returned object.
+    Q_INVOKABLE static StreamingPreferences* createForHost(const QString& hostUuid);
+
+    // Deletes the host's overrides so it follows the global preferences again.
+    static void removeHostOverrides(const QString& hostUuid);
+
+    QString hostUuid() const;
+
     Q_INVOKABLE static int
     getDefaultBitrate(int width, int height, int fps, bool yuv444);
 
+    // For host preferences, this stores only the per-host settings that differ from the
+    // global preferences, so the host keeps following global changes to everything else.
     Q_INVOKABLE void save();
+
+    // Host preferences only: drops the host's overrides and reloads the global values.
+    Q_INVOKABLE void resetToGlobal();
+
+    // Makes save() do nothing. A process that streams with preferences supplied through
+    // command-line options uses this so they never replace the saved preferences.
+    void disableSaving();
 
     void reload();
 
@@ -119,6 +140,7 @@ public:
     };
     Q_ENUM(CaptureSysKeysMode);
 
+    Q_PROPERTY(QString hostUuid READ hostUuid CONSTANT)
     Q_PROPERTY(int width MEMBER width NOTIFY displayModeChanged)
     Q_PROPERTY(int height MEMBER height NOTIFY displayModeChanged)
     Q_PROPERTY(int fps MEMBER fps NOTIFY displayModeChanged)
@@ -244,6 +266,14 @@ private:
 
     QString getSuffixFromLanguage(Language lang);
 
+    QString hostGroup() const;
+
+    QVariant hostSettingValue(const char* property) const;
+
+    void saveHostOverrides();
+
     QQmlEngine* m_QmlEngine;
+    QString m_HostUuid;
+    bool m_SavingDisabled = false;
 };
 

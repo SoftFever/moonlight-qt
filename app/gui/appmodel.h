@@ -29,6 +29,9 @@ public:
 
     Q_INVOKABLE Session* createSessionForApp(int appIndex);
 
+    // Opens the app in a new stream window, or reports the stream already open for the computer
+    Q_INVOKABLE void streamApp(int appIndex);
+
     Q_INVOKABLE int getDirectLaunchAppIndex();
 
     Q_INVOKABLE int getRunningAppId();

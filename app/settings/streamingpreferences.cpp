@@ -7,6 +7,7 @@
 #include <QLocale>
 #include <QReadWriteLock>
 #include <QtMath>
+#include <QMetaProperty>
 
 #include <QtDebug>
 
@@ -52,16 +53,99 @@
 #define SER_KEEPAWAKE "keepawake"
 #define SER_LANGUAGE "language"
 #define SER_RENDERER "renderer"
+#define SER_HOSTSTREAMSETTINGS "hoststreamsettings"
 
 #define CURRENT_DEFAULT_VER 2
 
 static StreamingPreferences* s_GlobalPrefs;
+
+// The settings a host can override, as {QSettings key, Q_PROPERTY name}. Overrides are stored
+// under SER_HOSTSTREAMSETTINGS/<host uuid>/<key>. Settings that describe this client device
+// (language, input devices, renderer, discovery, warnings) are global only.
+static const struct {
+    const char* key;
+    const char* property;
+} k_HostSettings[] = {
+    { SER_WIDTH, "width" },
+    { SER_HEIGHT, "height" },
+    { SER_FPS, "fps" },
+    { SER_BITRATE, "bitrateKbps" },
+    { SER_UNLOCK_BITRATE, "unlockBitrate" },
+    { SER_AUTOADJUSTBITRATE, "autoAdjustBitrate" },
+    { SER_WINDOWMODE, "windowMode" },
+    { SER_VSYNC, "enableVsync" },
+    { SER_FRAMEPACING, "framePacing" },
+    { SER_HDR, "enableHdr" },
+    { SER_AUDIOCFG, "audioConfig" },
+    { SER_HOSTAUDIO, "playAudioOnHost" },
+    { SER_MUTEONFOCUSLOSS, "muteOnFocusLoss" },
+    { SER_GAMEOPTS, "gameOptimizations" },
+    { SER_QUITAPPAFTER, "quitAppAfter" },
+    { SER_ABSMOUSEMODE, "absoluteMouseMode" },
+    { SER_CAPTURESYSKEYS, "captureSysKeysMode" },
+    { SER_VIDEODEC, "videoDecoderSelection" },
+    { SER_VIDEOCFG, "videoCodecConfig" },
+    { SER_YUV444, "enableYUV444" },
+    { SER_SHOWPERFOVERLAY, "showPerformanceOverlay" },
+};
 
 Q_GLOBAL_STATIC(QReadWriteLock, s_GlobalPrefsLock)
 
 StreamingPreferences::StreamingPreferences(QQmlEngine *qmlEngine)
     : m_QmlEngine(qmlEngine)
 {
+    reload();
+}
+
+StreamingPreferences::StreamingPreferences(const QString& hostUuid, QObject* parent)
+    : QObject(parent),
+      m_QmlEngine(nullptr),
+      m_HostUuid(hostUuid)
+{
+    reload();
+}
+
+StreamingPreferences* StreamingPreferences::createForHost(const QString& hostUuid)
+{
+    StreamingPreferences* prefs = new StreamingPreferences(hostUuid);
+    QQmlEngine::setObjectOwnership(prefs, QQmlEngine::JavaScriptOwnership);
+    return prefs;
+}
+
+void StreamingPreferences::removeHostOverrides(const QString& hostUuid)
+{
+    Q_ASSERT(!hostUuid.isEmpty());
+    QSettings().remove(QString(SER_HOSTSTREAMSETTINGS) + '/' + hostUuid);
+}
+
+QString StreamingPreferences::hostUuid() const
+{
+    return m_HostUuid;
+}
+
+QString StreamingPreferences::hostGroup() const
+{
+    return QString(SER_HOSTSTREAMSETTINGS) + '/' + m_HostUuid;
+}
+
+// Returns the property as QSettings stores it: enums as plain ints, so the stored value
+// never depends on the enum's registered type.
+QVariant StreamingPreferences::hostSettingValue(const char* property) const
+{
+    QMetaProperty metaProperty = metaObject()->property(metaObject()->indexOfProperty(property));
+    QVariant value = metaProperty.read(this);
+    return metaProperty.isEnumType() ? QVariant(value.toInt()) : value;
+}
+
+void StreamingPreferences::disableSaving()
+{
+    m_SavingDisabled = true;
+}
+
+void StreamingPreferences::resetToGlobal()
+{
+    Q_ASSERT(!m_HostUuid.isEmpty());
+    removeHostOverrides(m_HostUuid);
     reload();
 }
 
@@ -129,13 +213,13 @@ void StreamingPreferences::reload()
     bitrateKbps = settings.value(SER_BITRATE, getDefaultBitrate(width, height, fps, enableYUV444)).toInt();
     unlockBitrate = settings.value(SER_UNLOCK_BITRATE, false).toBool();
     autoAdjustBitrate = settings.value(SER_AUTOADJUSTBITRATE, true).toBool();
-    enableVsync = settings.value(SER_VSYNC, true).toBool();
-    gameOptimizations = settings.value(SER_GAMEOPTS, true).toBool();
+    enableVsync = settings.value(SER_VSYNC, false).toBool();
+    gameOptimizations = settings.value(SER_GAMEOPTS, false).toBool();
     playAudioOnHost = settings.value(SER_HOSTAUDIO, false).toBool();
     multiController = settings.value(SER_MULTICONT, true).toBool();
     enableMdns = settings.value(SER_MDNS, true).toBool();
     quitAppAfter = settings.value(SER_QUITAPPAFTER, false).toBool();
-    absoluteMouseMode = settings.value(SER_ABSMOUSEMODE, false).toBool();
+    absoluteMouseMode = settings.value(SER_ABSMOUSEMODE, true).toBool();
     absoluteTouchMode = settings.value(SER_ABSTOUCHMODE, true).toBool();
     framePacing = settings.value(SER_FRAMEPACING, false).toBool();
     connectionWarnings = settings.value(SER_CONNWARNINGS, true).toBool();
@@ -164,7 +248,7 @@ void StreamingPreferences::reload()
                                                   static_cast<int>(RendererSelection::RS_AUTO)).toInt());
     windowMode = static_cast<WindowMode>(settings.value(SER_WINDOWMODE,
                                                         // Try to load from the old preference value too
-                                                        static_cast<int>(settings.value(SER_FULLSCREEN, true).toBool() ?
+                                                        static_cast<int>(settings.value(SER_FULLSCREEN, false).toBool() ?
                                                                              recommendedFullScreenMode : WindowMode::WM_WINDOWED)).toInt());
     uiDisplayMode = static_cast<UIDisplayMode>(settings.value(SER_UIDISPLAYMODE,
                                                static_cast<int>(settings.value(SER_STARTWINDOWED, true).toBool() ? UIDisplayMode::UI_WINDOWED
@@ -192,6 +276,24 @@ void StreamingPreferences::reload()
     if (videoCodecConfig == VCC_FORCE_HEVC_HDR_DEPRECATED) {
         videoCodecConfig = VCC_AUTO;
         enableHdr = true;
+    }
+
+    if (!m_HostUuid.isEmpty()) {
+        settings.beginGroup(hostGroup());
+        for (const auto& setting : k_HostSettings) {
+            if (settings.contains(setting.key)) {
+                QMetaProperty metaProperty = metaObject()->property(metaObject()->indexOfProperty(setting.property));
+                QVariant value = settings.value(setting.key);
+                metaProperty.write(this, metaProperty.isEnumType() ? QVariant(value.toInt()) : value);
+            }
+        }
+        settings.endGroup();
+
+        // A host whose bitrate follows the default gets the default for its own
+        // resolution, frame rate, and chroma sampling rather than the global bitrate.
+        if (autoAdjustBitrate) {
+            bitrateKbps = getDefaultBitrate(width, height, fps, enableYUV444);
+        }
     }
 }
 
@@ -321,6 +423,15 @@ QString StreamingPreferences::getSuffixFromLanguage(StreamingPreferences::Langua
 
 void StreamingPreferences::save()
 {
+    if (m_SavingDisabled) {
+        return;
+    }
+
+    if (!m_HostUuid.isEmpty()) {
+        saveHostOverrides();
+        return;
+    }
+
     QSettings settings;
 
     settings.setValue(SER_WIDTH, width);
@@ -362,6 +473,27 @@ void StreamingPreferences::save()
     settings.setValue(SER_SWAPFACEBUTTONS, swapFaceButtons);
     settings.setValue(SER_CAPTURESYSKEYS, captureSysKeysMode);
     settings.setValue(SER_KEEPAWAKE, keepAwake);
+}
+
+void StreamingPreferences::saveHostOverrides()
+{
+    StreamingPreferences global{QString()};
+
+    QSettings settings;
+    settings.beginGroup(hostGroup());
+    for (const auto& setting : k_HostSettings) {
+        QVariant value = hostSettingValue(setting.property);
+
+        // The bitrate is derived from the other settings while it follows the default
+        bool derived = autoAdjustBitrate && qstrcmp(setting.key, SER_BITRATE) == 0;
+
+        if (!derived && value != global.hostSettingValue(setting.property)) {
+            settings.setValue(setting.key, value);
+        }
+        else {
+            settings.remove(setting.key);
+        }
+    }
 }
 
 int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool yuv444)

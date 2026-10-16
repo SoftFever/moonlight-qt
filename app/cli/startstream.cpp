@@ -1,6 +1,7 @@
 #include "startstream.h"
 #include "backend/computermanager.h"
 #include "backend/computerseeker.h"
+#include "backend/streamregistry.h"
 #include "streaming/session.h"
 
 #include <QCoreApplication>
@@ -80,10 +81,21 @@ public:
         case Event::ComputerFound:
             if (m_State == StateSeekComputer) {
                 if (event.computer->pairState == NvComputer::PS_PAIRED) {
+                    // Stay findable by UUID when we were started by host name or address
+                    if (event.computer->uuid.compare(m_ComputerName, Qt::CaseInsensitive) != 0) {
+                        m_Registration->addHost(event.computer->uuid);
+                    }
+
                     m_State = StateSeekApp;
                     m_Computer = event.computer;
                     m_TimeoutTimer->start(APP_SEEK_TIMEOUT);
                     emit q->searchingApp();
+
+                    // The app list may already be cached, in which case no further
+                    // state change may arrive to trigger the app search.
+                    Event appSearch(Event::ComputerUpdated);
+                    appSearch.computer = event.computer;
+                    handleEvent(appSearch);
                 } else {
                     m_State = StateFailure;
                     QString msg = QObject::tr("Computer %1 has not been paired. "
@@ -101,6 +113,9 @@ public:
                     app = m_Computer->appList[index];
                     m_TimeoutTimer->stop();
                     if (isNotStreaming() || isStreamingApp(app)) {
+                        // Report the app's exact title, which is what other processes compare
+                        m_Registration->setAppName(app.name);
+
                         m_State = StateStartSession;
                         session = new Session(m_Computer, app, m_Preferences);
                         emit q->sessionCreated(app.name, session);
@@ -142,12 +157,7 @@ public:
 
     int getAppIndex() const
     {
-        for (int i = 0; i < m_Computer->appList.length(); i++) {
-            if (m_Computer->appList[i].name.toLower() == m_AppName.toLower()) {
-                return i;
-            }
-        }
-        return -1;
+        return NvApp::indexForName(m_Computer->appList, m_AppName);
     }
 
     bool isNotStreaming() const
@@ -174,6 +184,7 @@ public:
     QString m_ComputerName;
     QString m_AppName;
     StreamingPreferences *m_Preferences;
+    StreamRegistration *m_Registration;
     ComputerManager *m_ComputerManager;
     ComputerSeeker *m_ComputerSeeker;
     NvComputer *m_Computer;
@@ -191,6 +202,11 @@ Launcher::Launcher(QString computer, QString app,
     d->m_AppName = app;
     d->m_Preferences = preferences;
     d->m_State = StateInit;
+
+    // Register as this host's stream window for its whole lifetime, so other Moonlight
+    // processes bring it forward instead of starting another stream to the same host
+    d->m_Registration = new StreamRegistration(app, this);
+    d->m_Registration->addHost(computer);
     d->m_TimeoutTimer = new QTimer(this);
     d->m_TimeoutTimer->setSingleShot(true);
     connect(d->m_TimeoutTimer, &QTimer::timeout,

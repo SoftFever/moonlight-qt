@@ -248,6 +248,8 @@ ComputerManager::~ComputerManager()
 
 void DelayedFlushThread::run() {
     for (;;) {
+        quint64 savedUpTo = 0;
+
         // Wait for a delayed flush request or an interruption
         {
             QMutexLocker locker(&m_ComputerManager->m_DelayedFlushMutex);
@@ -265,6 +267,9 @@ void DelayedFlushThread::run() {
 
             // Reset the delayed flush flag to ensure any racing saveHosts() call will set it again
             m_ComputerManager->m_NeedsDelayedFlush = false;
+
+            // This flush covers every save requested so far
+            savedUpTo = m_ComputerManager->m_HostSaveTracker.requested();
 
             // Update the last serialized hosts map under the delayed flush mutex
             m_ComputerManager->m_LastSerializedHosts.clear();
@@ -308,6 +313,9 @@ void DelayedFlushThread::run() {
             // Finally, delete the backup copy
             settings.remove(SER_HOSTS_BACKUP);
         }
+
+        // QSettings syncs its writes when it is destroyed at the end of the block above
+        m_ComputerManager->m_HostSaveTracker.complete(savedUpTo);
     }
 }
 
@@ -319,7 +327,13 @@ void ComputerManager::saveHosts()
     // to persist our host list to disk (especially when a host has a bunch of apps).
     QMutexLocker locker(&m_DelayedFlushMutex);
     m_NeedsDelayedFlush = true;
+    m_HostSaveTracker.request();
     m_DelayedFlushCondition.wakeOne();
+}
+
+bool ComputerManager::waitForHostsSaved(int timeoutMs)
+{
+    return m_HostSaveTracker.waitUntilSaved(m_HostSaveTracker.requested(), timeoutMs);
 }
 
 QHostAddress ComputerManager::getBestGlobalAddressV6(QVector<QHostAddress> &addresses)

@@ -61,6 +61,11 @@ public:
 
     void parse(const QStringList &args, StreamingPreferences *preferences);
 
+    // The options that make a stream use the per-host settings of these preferences.
+    // Callers put "--", the host, and the app after them, so an app name that starts
+    // with '-' is not taken for an option.
+    QStringList toArguments(const StreamingPreferences& preferences) const;
+
     QString getHost() const;
     QString getAppName() const;
 
