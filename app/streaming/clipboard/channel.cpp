@@ -287,9 +287,10 @@ void ClipboardChannel::engineAnnounceAck(qint64 generation, const QString& statu
             m_State->syncedRevision = it->revision;
         }
         if (installed) {
-            // The host now holds this client's content, which supersedes any host announcement
-            // still waiting to be pulled (the host sends no CLEAR to the channel it took from)
+            // The host now holds this client's content, which supersedes the host's own last
+            // announcement (the host sends no CLEAR to the channel it took the clipboard from)
             m_State->hostUnpulled = false;
+            m_State->hostFormats.clear();
         }
         m_State->pending.erase(it);
     }

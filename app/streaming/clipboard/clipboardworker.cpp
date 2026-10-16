@@ -274,6 +274,9 @@ void ClipboardWorker::formatsFetched(Token token, const QHash<QString, QByteArra
     };
 
     if (pull.hostEpoch != m_State->hostEpoch) {
+        if (pull.explicitRequest) {
+            showNotice("The host clipboard changed - press Ctrl+Alt+Shift+H again to bring the new one");
+        }
         ack(Error::StaleGeneration);
         return;
     }
@@ -290,6 +293,9 @@ void ClipboardWorker::formatsFetched(Token token, const QHash<QString, QByteArra
     }
 
     if (data.isEmpty()) {
+        if (pull.explicitRequest) {
+            showNotice("Bringing the host clipboard failed (" + (error.isEmpty() ? QString(Error::IoError) : error) + ")");
+        }
         ack(error.isEmpty() ? QString(Error::IoError) : error);
         return;
     }
@@ -376,7 +382,7 @@ void ClipboardWorker::bringHostClipboard()
         startPull(true);
     }
     else {
-        showNotice("The host clipboard has nothing this Mac can paste");
+        showNotice("The host clipboard has nothing new to bring to this Mac");
     }
 }
 
