@@ -347,6 +347,23 @@ private slots:
         QCOMPARE(ChannelEngine::conflictRetryDelayMs(5), -1);
     }
 
+    void gameStreamRefusalCarriesItsXmlStatus()
+    {
+        Recorder recorder;
+        ChannelEngine engine(&recorder, "h:1", defaultHello());
+        engine.start(0);
+        QByteArray body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                          "<root status_code=\"401\" status_message=\"The client is not authorized. Certificate verification failed.\"/>";
+        QByteArray response = "HTTP/1.1 200 OK\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body;
+
+        // The body arrives after the header
+        engine.feed(response.left(response.size() - 20), 0);
+        QVERIFY(!recorder.closed);
+        engine.feed(response.right(20), 0);
+        QVERIFY(recorder.closed);
+        QCOMPARE(recorder.httpStatus, 401);
+    }
+
     void helloReplyMustComeFirst()
     {
         Recorder recorder;

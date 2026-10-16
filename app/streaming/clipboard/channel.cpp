@@ -233,8 +233,9 @@ void ClipboardChannel::engineClosed(const QString& reason, int httpStatus)
         scheduleReconnect(conflictDelay);
     }
     else if (httpStatus == 403 || httpStatus == 401) {
-        // 401 comes from the host's TLS client check (not paired, or disabled) before the upgrade
-        showNotice("Clipboard sync is turned off on the host for this device");
+        // 403: clipboard sync is off on the host, for this client, or the host has no channel
+        // left; 401: the host does not accept this client (not paired, or disabled)
+        showNotice("The host refused clipboard sync for this device");
     }
     else if (httpStatus == 0 && m_Reconnects < k_MaxReconnects) {
         m_Reconnects++;

@@ -1,6 +1,7 @@
 #include "channelengine.h"
 
 #include <QJsonArray>
+#include <QRegularExpression>
 
 #include <algorithm>
 
@@ -95,7 +96,6 @@ bool ChannelEngine::parseUpgradeResponse(qint64 nowMs)
     }
 
     QByteArray header = m_UpgradeBuffer.left(headerEnd);
-    m_UpgradeBuffer.remove(0, headerEnd + 4);
 
     QList<QByteArray> lines = header.split('\n');
     QList<QByteArray> statusParts = lines.value(0).trimmed().split(' ');
@@ -106,24 +106,44 @@ bool ChannelEngine::parseUpgradeResponse(qint64 nowMs)
         return false;
     }
 
+    QHash<QByteArray, QByteArray> headers;
+    for (int i = 1; i < lines.size(); i++) {
+        QByteArray line = lines[i].trimmed();
+        int colon = line.indexOf(':');
+        if (colon > 0) {
+            headers.insert(line.left(colon).trimmed().toLower(), line.mid(colon + 1).trimmed());
+        }
+    }
+
+    if (status == 200) {
+        // The host's TLS client check refuses a client it does not accept (not paired, or
+        // disabled) before the upgrade handler, the GameStream way: HTTP 200 with the real
+        // status in the XML body's status_code
+        qint64 length = headers.value("content-length").toLongLong(&ok);
+        if (!ok || length > k_MaxUpgradeHeaderBytes) {
+            finishClose("Host refused the clipboard channel", status);
+            return false;
+        }
+        if (m_UpgradeBuffer.size() - (headerEnd + 4) < length) {
+            // The rest of the body is still on its way
+            return false;
+        }
+
+        QRegularExpressionMatch match = QRegularExpression("status_code=\"(\\d+)\"")
+                                            .match(QString::fromUtf8(m_UpgradeBuffer.mid(headerEnd + 4, length)));
+        int xmlStatus = match.hasMatch() ? match.captured(1).toInt() : status;
+        finishClose(QString("Host refused the clipboard channel (status %1)").arg(xmlStatus), xmlStatus);
+        return false;
+    }
+
     if (status != 101) {
         finishClose(QString("Host refused the clipboard channel (HTTP %1)").arg(status), status);
         return false;
     }
 
-    bool upgradeHeader = false;
-    for (int i = 1; i < lines.size(); i++) {
-        QByteArray line = lines[i].trimmed();
-        int colon = line.indexOf(':');
-        if (colon <= 0) {
-            continue;
-        }
-        QByteArray name = line.left(colon).trimmed().toLower();
-        QByteArray value = line.mid(colon + 1).trimmed().toLower();
-        if (name == "upgrade" && value == "sunshine-clipboard") {
-            upgradeHeader = true;
-        }
-    }
+    m_UpgradeBuffer.remove(0, headerEnd + 4);
+
+    bool upgradeHeader = headers.value("upgrade").toLower() == "sunshine-clipboard";
 
     if (!upgradeHeader) {
         finishClose("Upgrade response for another protocol", 0);
