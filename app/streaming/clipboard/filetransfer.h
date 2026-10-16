@@ -32,10 +32,15 @@ namespace Clipboard
         QHash<QString, int> m_Taken;           // key(mapped path) -> 1
     };
 
-    // One local entry of a manifest this client serves
+    // One local entry of a manifest this client serves. It is reached again the way it was
+    // enumerated: from the copied item (rootPath, checked against its recorded identity) down
+    // through its components, each opened relative to its parent without following links.
     struct LocalEntry
     {
-        QString absolutePath;
+        QString rootPath;
+        dev_t rootDevice = 0;
+        ino_t rootInode = 0;
+        QList<QByteArray> components;
         bool dir = false;
         qint64 size = 0;
         dev_t device = 0;
@@ -50,13 +55,15 @@ namespace Clipboard
         qint64 totalBytes = 0;
     };
 
-    // Walks the given files and folders (bundles included, as folders) without following
-    // symlinks; symlinks and special files are left out. Fails with an error code
-    // (too_large, io_error, not_permitted) when a limit is exceeded or the walk fails.
+    // Walks the given files and folders (bundles included, as folders) from opened directory
+    // handles without following links; links, special files and names a receiver must refuse
+    // are left out. Fails with an error code (too_large, io_error, not_permitted) when a limit is
+    // exceeded or the walk fails.
     bool buildManifest(const QStringList& roots, qint64 maxTransferSize, LocalManifest* manifest, QString* errorCode);
 
     // Reads exactly length bytes at offset from a manifest entry, refusing a file that is not
-    // the one recorded at enumeration. A short read is io_error.
+    // the one recorded at enumeration (a replaced file or directory, a link, a FIFO: nothing is
+    // opened in a way that could block). A short read is io_error.
     class EntryReader
     {
     public:

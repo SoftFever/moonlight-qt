@@ -2036,6 +2036,9 @@ void Session::exec()
     // Toggle the stats overlay if requested by the user
     m_OverlayManager.setOverlayState(Overlay::OverlayDebug, m_Preferences->showPerformanceOverlay);
 
+#ifdef HAVE_CLIPBOARD_SYNC
+    Clipboard::setSdlLoopRunning(true);
+#endif
     startClipboard();
 
     // Switch to async logging mode when we enter the SDL loop
@@ -2429,6 +2432,9 @@ DispatchDeferredCleanup:
     }
 
     // Held input may still be replayed while clipboard sync stops, so it goes first
+#ifdef HAVE_CLIPBOARD_SYNC
+    Clipboard::setSdlLoopRunning(false);
+#endif
     stopClipboard();
 
     // Raise any keys that are still down

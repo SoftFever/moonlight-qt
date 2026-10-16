@@ -51,6 +51,11 @@ bool ShortcutMapper::isModifierScancode(SDL_Scancode scancode)
     }
 }
 
+short ShortcutMapper::commandKeyCode() const
+{
+    return static_cast<short>((m_HeldCommandScancode == SDL_SCANCODE_RGUI ? VK_RWIN : VK_LWIN) | VK_FLAG);
+}
+
 short ShortcutMapper::virtualKeyFor(SDL_Scancode scancode)
 {
     // The letter keys' virtual keys follow their scancodes, as in SdlInputHandler::handleKeyEvent()
@@ -125,6 +130,12 @@ bool ShortcutMapper::handleKeyEvent(const SDL_KeyboardEvent* event, bool systemK
             if (m_HeldCommand == HeldCommand::Held) {
                 m_HeldCommand = HeldCommand::Consumed;
             }
+            else if (m_HeldCommand == HeldCommand::Sent) {
+                // Cmd went out for an earlier key (Cmd+Tab, then Cmd+V): the host must not see it
+                // held during the Ctrl chord
+                m_Sink->sendMappedKey(commandKeyCode(), false, MODIFIER_EXTENDED);
+                m_HeldCommand = HeldCommand::Consumed;
+            }
 
             char modifiers = MODIFIER_CTRL | otherModifiers(mod);
             if (m_MappedKeysDown.isEmpty()) {
@@ -147,12 +158,12 @@ bool ShortcutMapper::handleKeyEvent(const SDL_KeyboardEvent* event, bool systemK
         }
     }
 
-    if (down && m_HeldCommand == HeldCommand::Held && !isModifierScancode(scancode)) {
-        // Another key while Cmd is held: Cmd is a real modifier for it, so it goes out first.
-        // Other modifiers pressed meanwhile (Cmd, Shift, V) leave it held, so a mapped chord
-        // still never sends Cmd.
-        short keyCode = static_cast<short>((m_HeldCommandScancode == SDL_SCANCODE_LGUI ? VK_LWIN : VK_RWIN) | VK_FLAG);
-        m_Sink->sendMappedKey(keyCode, true, MODIFIER_META | MODIFIER_EXTENDED);
+    if (down && (m_HeldCommand == HeldCommand::Held || m_HeldCommand == HeldCommand::Consumed) &&
+            !isModifierScancode(scancode)) {
+        // Another key while Cmd is held: Cmd is a real modifier for it, so it goes out first,
+        // also after a mapped chord (Cmd+C, then Cmd+Tab). Other modifiers pressed meanwhile
+        // (Cmd, Shift, V) leave it held, so a mapped chord still never sends Cmd.
+        m_Sink->sendMappedKey(commandKeyCode(), true, MODIFIER_META | MODIFIER_EXTENDED);
         m_HeldCommand = HeldCommand::Sent;
     }
 

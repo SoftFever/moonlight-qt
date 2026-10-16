@@ -6,6 +6,8 @@
 #include <QSet>
 #include <QtDebug>
 
+#include <algorithm>
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -87,7 +89,14 @@ QString ReceivedPathMapper::map(const QString& path, bool dir)
             extension = name.mid(dot);
         }
         for (int n = 2; ; n++) {
-            candidate = mappedParent + QString("%1 (%2)%3").arg(stem).arg(n).arg(extension);
+            // The suffix must not push the name past the segment limit: the stem gives way,
+            // never splitting a surrogate pair
+            QString suffix = QString(" (%1)%2").arg(n).arg(extension);
+            QString trimmed = stem;
+            while (!trimmed.isEmpty() && (trimmed + suffix).toUtf8().size() > k_MaxPathSegment) {
+                trimmed.chop(trimmed.size() >= 2 && trimmed.at(trimmed.size() - 1).isLowSurrogate() ? 2 : 1);
+            }
+            candidate = mappedParent + trimmed + suffix;
             if (!m_Taken.contains(key(candidate))) {
                 break;
             }
@@ -111,29 +120,22 @@ struct WalkState
     int skipped = 0;
 };
 
-bool addEntry(WalkState& state, const QString& absolutePath, const QString& relativePath, int depth)
+QString errorFor(int error)
+{
+    return error == EACCES || error == EPERM ? Error::NotPermitted : Error::IoError;
+}
+
+// Records one entry whose metadata is st, then walks into it when it is a directory. dirFd is
+// the entry's own opened directory (or -1 for a file); it is closed here.
+bool addEntry(WalkState& state, const LocalEntry& base, const QString& relativePath, const struct stat& st, int dirFd, int depth)
 {
     if (state.manifest->entries.size() >= k_MaxManifestEntries || depth > k_MaxPathDepth ||
             relativePath.toUtf8().size() > k_MaxPathLength) {
         state.error = Error::TooLarge;
+        if (dirFd >= 0) {
+            close(dirFd);
+        }
         return false;
-    }
-
-    QByteArray native = QFile::encodeName(absolutePath);
-    struct stat st;
-    if (lstat(native.constData(), &st) != 0) {
-        state.error = errno == EACCES || errno == EPERM ? Error::NotPermitted : Error::IoError;
-        return false;
-    }
-
-    // Links are never followed and special files have no content to send. Names a receiver
-    // must refuse (a ':', a trailing dot, a segment over 255 bytes, ...) are left out too, as
-    // the host does for its own files, so one such name does not fail the whole copy.
-    QString name = relativePath.mid(relativePath.lastIndexOf('/') + 1);
-    if ((!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) ||
-            !isValidReceivedPath(name.normalized(QString::NormalizationForm_C))) {
-        state.skipped++;
-        return true;
     }
 
     ManifestEntry entry;
@@ -145,8 +147,7 @@ bool addEntry(WalkState& state, const QString& absolutePath, const QString& rela
     entry.size = entry.dir ? 0 : st.st_size;
     entry.mtime = st.st_mtimespec.tv_sec;
 
-    LocalEntry local;
-    local.absolutePath = absolutePath;
+    LocalEntry local = base;
     local.dir = entry.dir;
     local.size = entry.size;
     local.device = st.st_dev;
@@ -164,32 +165,73 @@ bool addEntry(WalkState& state, const QString& absolutePath, const QString& rela
     state.manifest->entries.append(entry);
     state.manifest->local.append(local);
 
-    if (entry.dir) {
-        DIR* dir = opendir(native.constData());
-        if (dir == nullptr) {
-            state.error = errno == EACCES || errno == EPERM ? Error::NotPermitted : Error::IoError;
-            return false;
-        }
+    if (!entry.dir) {
+        return true;
+    }
 
-        QStringList names;
-        while (struct dirent* dirEntry = readdir(dir)) {
-            QString name = QFile::decodeName(dirEntry->d_name);
-            if (name != "." && name != "..") {
-                names.append(name);
-            }
-        }
-        closedir(dir);
+    DIR* dir = fdopendir(dirFd);
+    if (dir == nullptr) {
+        state.error = errorFor(errno);
+        close(dirFd);
+        return false;
+    }
 
-        // A stable order makes manifests reproducible
-        names.sort();
-        for (const QString& name : std::as_const(names)) {
-            if (!addEntry(state, absolutePath + '/' + name, relativePath + '/' + name, depth + 1)) {
-                return false;
-            }
+    QList<QByteArray> names;
+    while (struct dirent* dirEntry = readdir(dir)) {
+        if (strcmp(dirEntry->d_name, ".") != 0 && strcmp(dirEntry->d_name, "..") != 0) {
+            names.append(dirEntry->d_name);
         }
     }
 
-    return true;
+    // A stable order makes manifests reproducible
+    std::sort(names.begin(), names.end());
+
+    bool ok = true;
+    for (const QByteArray& native : std::as_const(names)) {
+        QString name = QFile::decodeName(native);
+
+        // Links are never followed and special files have no content to send. Names a
+        // receiver must refuse (a ':', a trailing dot, a segment over 255 bytes, ...) are left
+        // out too, as the host does for its own files, so one such name does not fail the copy.
+        struct stat childSt;
+        if (fstatat(dirfd(dir), native.constData(), &childSt, AT_SYMLINK_NOFOLLOW) != 0) {
+            state.error = errorFor(errno);
+            ok = false;
+            break;
+        }
+        if ((!S_ISREG(childSt.st_mode) && !S_ISDIR(childSt.st_mode)) ||
+                !isValidReceivedPath(name.normalized(QString::NormalizationForm_C))) {
+            state.skipped++;
+            continue;
+        }
+
+        int childFd = -1;
+        if (S_ISDIR(childSt.st_mode)) {
+            childFd = openat(dirfd(dir), native.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            struct stat opened;
+            if (childFd < 0) {
+                state.error = errorFor(errno);
+                ok = false;
+                break;
+            }
+            if (fstat(childFd, &opened) != 0 || opened.st_dev != childSt.st_dev || opened.st_ino != childSt.st_ino) {
+                // Replaced between listing and opening
+                close(childFd);
+                state.skipped++;
+                continue;
+            }
+        }
+
+        LocalEntry child = base;
+        child.components.append(native);
+        if (!addEntry(state, child, relativePath + '/' + name, childSt, childFd, depth + 1)) {
+            ok = false;
+            break;
+        }
+    }
+
+    closedir(dir);
+    return ok;
 }
 
 }
@@ -204,15 +246,47 @@ bool buildManifest(const QStringList& roots, qint64 maxTransferSize, LocalManife
             root.chop(1);
         }
 
-        // Top-level names from different folders can coincide; later ones get a suffix
+        // The copied item itself: never a link, never opened in a way that could block
+        int fd = ::open(QFile::encodeName(root).constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        struct stat st;
+        if (fd < 0) {
+            if (errno == ELOOP) {
+                state.skipped++;
+                continue;
+            }
+            *errorCode = errorFor(errno);
+            return false;
+        }
+        if (fstat(fd, &st) != 0) {
+            *errorCode = errorFor(errno);
+            close(fd);
+            return false;
+        }
+
         QString name = root.mid(root.lastIndexOf('/') + 1);
+        if ((!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) ||
+                !isValidReceivedPath(name.normalized(QString::NormalizationForm_C))) {
+            state.skipped++;
+            close(fd);
+            continue;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            close(fd);
+            fd = -1;
+        }
+
+        // Top-level names from different folders can coincide; later ones get a suffix
         QString unique = name;
-        for (int n = 2; topLevel.contains(unique.toCaseFolded()); n++) {
+        for (int n = 2; topLevel.contains(unique.normalized(QString::NormalizationForm_C).toCaseFolded()); n++) {
             unique = QString("%1 (%2)").arg(name).arg(n);
         }
-        topLevel.insert(unique.toCaseFolded());
+        topLevel.insert(unique.normalized(QString::NormalizationForm_C).toCaseFolded());
 
-        if (!addEntry(state, root, unique, 1)) {
+        LocalEntry base;
+        base.rootPath = root;
+        base.rootDevice = st.st_dev;
+        base.rootInode = st.st_ino;
+        if (!addEntry(state, base, unique, st, fd, 1)) {
             *errorCode = state.error;
             return false;
         }
@@ -248,18 +322,40 @@ bool EntryReader::open(const LocalEntry& entry, qint64 offset, qint64 length, QS
         return false;
     }
 
-    m_Fd = ::open(QFile::encodeName(entry.absolutePath).constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (m_Fd < 0) {
-        *errorCode = errno == EACCES || errno == EPERM ? Error::NotPermitted : Error::IoError;
+    // Down from the copied item, each step relative to the last and never through a link; the
+    // final open does not block on a FIFO swapped in for the file
+    int fd = ::open(QFile::encodeName(entry.rootPath).constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_dev != entry.rootDevice || st.st_ino != entry.rootInode) {
+        *errorCode = fd < 0 && (errno == EACCES || errno == EPERM) ? Error::NotPermitted : Error::IoError;
+        if (fd >= 0) {
+            close(fd);
+        }
         return false;
     }
 
+    for (int i = 0; i < entry.components.size(); i++) {
+        bool last = i == entry.components.size() - 1;
+        int flags = last ? (O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                         : (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int next = openat(fd, entry.components[i].constData(), flags);
+        close(fd);
+        if (next < 0) {
+            *errorCode = errno == EACCES || errno == EPERM ? Error::NotPermitted : Error::IoError;
+            return false;
+        }
+        fd = next;
+    }
+    m_Fd = fd;
+
     // A path replaced after enumeration is a different file
-    struct stat st;
     if (fstat(m_Fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_dev != entry.device || st.st_ino != entry.inode) {
         *errorCode = Error::IoError;
         return false;
     }
+
+    // Reads block normally once the file is known to be the regular file that was enumerated
+    fcntl(m_Fd, F_SETFL, fcntl(m_Fd, F_GETFL) & ~O_NONBLOCK);
 
     if (lseek(m_Fd, offset, SEEK_SET) != offset) {
         *errorCode = Error::IoError;

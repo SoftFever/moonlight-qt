@@ -181,6 +181,10 @@ namespace Clipboard
         QList<quint32> m_ResponseOrder;
         QHash<quint32, Request> m_Requests;
         QHash<quint32, Response> m_Responses;
+        bool claimPeerStream(quint32 streamId);
+
+        // Host stream ids already used: every even id up to the floor, plus those above it
+        quint32 m_PeerStreamFloor = 0;
         QSet<quint32> m_SeenPeerStreams;
         quint32 m_NextStreamId = 1;
 

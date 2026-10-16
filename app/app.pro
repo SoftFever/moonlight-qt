@@ -265,7 +265,8 @@ macx {
         streaming/clipboard/filetransfer.cpp \
         streaming/clipboard/pastebarrier.cpp \
         streaming/clipboard/pasteboard_mac.mm \
-        streaming/clipboard/protocol.cpp
+        streaming/clipboard/protocol.cpp \
+        streaming/clipboard/syncstate.cpp
     HEADERS += \
         streaming/clipboard/channel.h \
         streaming/clipboard/channelengine.h \
@@ -275,7 +276,8 @@ macx {
         streaming/clipboard/filetransfer.h \
         streaming/clipboard/pastebarrier.h \
         streaming/clipboard/pasteboard.h \
-        streaming/clipboard/protocol.h
+        streaming/clipboard/protocol.h \
+        streaming/clipboard/syncstate.h
 }
 
 # Platform-specific renderers and decoders

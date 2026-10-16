@@ -28,6 +28,9 @@ namespace Clipboard
             HideNotice,    // hide the notice with this serial, unless a newer one replaced it
         };
 
+        explicit SdlNotification(Kind kind)
+            : kind(kind) {}
+
         Kind kind;
         qint64 revision = -1;
         bool installed = false;
@@ -37,7 +40,12 @@ namespace Clipboard
         quint32 serial = 0;
     };
 
+    // Posts to the SDL thread while its event loop runs; afterwards the notification is dropped
     void postToSdl(SdlNotification* notification);
+
+    // The stream's SDL loop starts or stops taking SDL_CODE_CLIPBOARD events. Stopping drops
+    // the ones still queued, and a new start makes hide timers of earlier notices harmless.
+    void setSdlLoopRunning(bool running);
 
     // State the SDL, network and worker threads share. The mutex is only ever held for plain
     // reads and writes of these fields, never across I/O or a call into another component.

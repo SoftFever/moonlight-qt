@@ -10,7 +10,9 @@
 #include "pastebarrier.h"
 #include "protocol.h"
 #include "shortcutmapper.h"
+#include "syncstate.h"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -393,6 +395,50 @@ private slots:
         QCOMPARE(json(frames.last())["code"].toString(), QString(Error::BadRequest));
     }
 
+    void dataBeforeHelloReplyIsFatal()
+    {
+        Recorder recorder;
+        ChannelEngine engine(&recorder, "h:1", defaultHello());
+        engine.start(0);
+        engine.feed(upgradeOk() + encodeFrame(MsgData, 0, 2, "x"), 0);
+        QVERIFY(recorder.closed);
+    }
+
+    void channelMessagesMustUseStreamZero()
+    {
+        OpenEngine e;
+        e.engine.feed(hostFrame(MsgAnnounceAck, 1, QJsonObject { { "generation", 1 }, { "status", k_AckInstalled } }), e.now);
+        QVERIFY(e.recorder.closed);
+        QVERIFY(e.recorder.acks.isEmpty());
+    }
+
+    void mistypedHelloReplyIsFatal()
+    {
+        for (const QJsonObject& reply : { QJsonObject { { "version", 1 }, { "limits", "big" } },
+                                          QJsonObject { { "version", 1 }, { "policy", QJsonArray() } },
+                                          QJsonObject { { "version", 1 }, { "formats", QJsonArray { 1 } } },
+                                          QJsonObject { { "version", 1 }, { "formats", "text" } } }) {
+            Recorder recorder;
+            ChannelEngine engine(&recorder, "h:1", defaultHello());
+            engine.start(0);
+            engine.feed(upgradeOk() + hostFrame(MsgHelloReply, 0, reply), 0);
+            QVERIFY(recorder.closed);
+            QVERIFY(!recorder.opened);
+        }
+    }
+
+    void hostStreamIdsMayArriveOutOfOrder()
+    {
+        OpenEngine e;
+        for (quint32 id : { 2u, 6u, 4u, 8u }) {
+            e.engine.feed(hostFrame(MsgGet, id, QJsonObject()), e.now);
+            e.engine.respondError(id, Error::IoError);
+        }
+        QVERIFY(!e.recorder.closed);
+        e.engine.feed(hostFrame(MsgGet, 6, QJsonObject()), e.now);
+        QVERIFY(e.recorder.closed);
+    }
+
     void pingIsAnswered()
     {
         OpenEngine e;
@@ -674,6 +720,93 @@ private slots:
         QCOMPARE(host.replayed.size(), 1);
     }
 
+
+    // Sync state rules, driven by the engine and feeding the barrier as ClipboardChannel does
+
+    void announcementsNeedAnOpenFocusedChannel()
+    {
+        SharedState state;
+        state.formats = supportedFormats();
+        QStringList announced;
+        QCOMPARE(recordAnnouncement(state, 7, { Mime::Text }, &announced), 0);
+
+        state.open = true;
+        state.clientToHost = true;
+        QCOMPARE(recordAnnouncement(state, 7, { Mime::Text }, &announced), 0);
+
+        // Only the focused stream offers the Mac clipboard, checked when it is published
+        state.focused = true;
+        QCOMPARE(recordAnnouncement(state, 7, { Mime::Text, Mime::Files }, &announced), 1);
+        QCOMPARE(announced, QStringList({ Mime::Text }));
+
+        // A pending announcement or the synced revision is not announced again
+        QCOMPARE(recordAnnouncement(state, 7, { Mime::Text }, &announced), 0);
+        state.syncedRevision = 8;
+        QCOMPARE(recordAnnouncement(state, 8, { Mime::Text }, &announced), 0);
+
+        state.files = true;
+        QCOMPARE(recordAnnouncement(state, 9, { Mime::Files }, &announced), 2);
+        QVERIFY(state.pending.value(2).hasFiles);
+        QCOMPARE(state.currentGeneration, 2);
+        QCOMPARE(state.currentRevision, 9);
+    }
+
+    void installedAckReleasesThePasteAndSupersedesTheHostAnnouncement()
+    {
+        SharedState state;
+        state.open = state.clientToHost = state.focused = true;
+        state.formats = supportedFormats();
+
+        OpenEngine e;
+        QStringList announced;
+        qint64 first = recordAnnouncement(state, 10, { Mime::Text }, &announced);
+        e.engine.sendAnnounce(first, announced);
+        qint64 second = recordAnnouncement(state, 11, { Mime::Text }, &announced);
+        e.engine.sendAnnounce(second, announced);
+        QVERIFY(recordHostAnnouncement(state, 4, { AnnouncedFormat { Mime::Text, -1 } }));
+        qint64 epoch = state.hostEpoch;
+
+        FakeBarrierHost host;
+        host.current = 10;
+        host.synced = 4;
+        PasteBarrier barrier(&host);
+        QVERIFY(barrier.filter(key(true, SDL_SCANCODE_V, KMOD_LCTRL), 0));
+
+        // The ACK for the older generation arrives after the newer one was announced
+        e.engine.feed(hostFrame(MsgAnnounceAck, 0, QJsonObject { { "generation", 1 }, { "status", k_AckInstalled } }), e.now);
+        QCOMPARE(e.recorder.acks.size(), 1);
+        AckResult result = resolveAck(state, e.recorder.acks[0].first, e.recorder.acks[0].second);
+        QVERIFY(result.known && result.installed);
+        barrier.ackResolved(result.revision, result.installed);
+        QVERIFY(!barrier.isHolding());
+        QCOMPARE(state.syncedRevision, 10);
+
+        // The host's own announcement is superseded and pulls of it are invalidated
+        QVERIFY(!state.hostUnpulled);
+        QVERIFY(state.hostFormats.isEmpty());
+        QVERIFY(state.hostEpoch != epoch);
+
+        // Resolved generations are ignored afterwards
+        QVERIFY(!resolveAck(state, 1, k_AckInstalled).known);
+        AckResult stale = resolveAck(state, 2, Error::StaleGeneration);
+        QVERIFY(stale.known && !stale.installed);
+        QCOMPARE(state.syncedRevision, 10);
+    }
+
+    void hostAnnouncementsAndClears()
+    {
+        SharedState state;
+        QVERIFY(recordHostAnnouncement(state, 3, {}));
+        QVERIFY(!recordHostAnnouncement(state, 3, {}));
+        QVERIFY(state.hostUnpulled);
+        state.syncedRevision = 9;
+        QVERIFY(!recordHostClear(state, 2));
+        QCOMPARE(state.syncedRevision, 9);
+        QVERIFY(recordHostClear(state, 3));
+        QCOMPARE(state.syncedRevision, k_NothingSynced);
+        QVERIFY(!state.hostUnpulled);
+    }
+
     // Paste barrier
 
     void pastePredicate()
@@ -921,6 +1054,54 @@ private slots:
         QCOMPARE(sink.sent[1].modifiers, char(MODIFIER_CTRL | MODIFIER_SHIFT));
     }
 
+    void captureMappedChordAfterCommandWentOut()
+    {
+        // Cmd+Tab, then Cmd+V without releasing Cmd: Cmd is released on the host before the chord
+        FakeSink sink;
+        ShortcutMapper mapper(&sink);
+        mapper.setEnabled(true);
+        SDL_Event cmd = key(true, SDL_SCANCODE_LGUI, KMOD_LGUI);
+        SDL_Event tab = key(true, SDL_SCANCODE_TAB, KMOD_LGUI);
+        SDL_Event v = key(true, SDL_SCANCODE_V, KMOD_LGUI);
+        mapper.handleKeyEvent(&cmd.key, true);
+        QVERIFY(!mapper.handleKeyEvent(&tab.key, true));
+        QVERIFY(mapper.handleKeyEvent(&v.key, true));
+        QCOMPARE(sink.sent.size(), 4);
+        QCOMPARE(sink.sent[0].keyCode, VK_LWIN);
+        QVERIFY(sink.sent[0].down);
+        QCOMPARE(sink.sent[1].keyCode, VK_LWIN);
+        QVERIFY(!sink.sent[1].down);
+        QCOMPARE(sink.sent[2].keyCode, VK_CTRL);
+        QCOMPARE(sink.sent[3].keyCode, VK_V);
+
+        // Cmd was already released on the host, so its key-up goes nowhere
+        SDL_Event cmdUp = key(false, SDL_SCANCODE_LGUI, KMOD_NONE);
+        QVERIFY(mapper.handleKeyEvent(&cmdUp.key, true));
+    }
+
+    void captureCommandReturnsAfterAMappedChord()
+    {
+        // Cmd+C, then Cmd+Tab without releasing Cmd: Tab needs Cmd held on the host
+        FakeSink sink;
+        ShortcutMapper mapper(&sink);
+        mapper.setEnabled(true);
+        SDL_Event cmd = key(true, SDL_SCANCODE_LGUI, KMOD_LGUI);
+        SDL_Event c = key(true, SDL_SCANCODE_C, KMOD_LGUI);
+        SDL_Event cUp = key(false, SDL_SCANCODE_C, KMOD_LGUI);
+        SDL_Event tab = key(true, SDL_SCANCODE_TAB, KMOD_LGUI);
+        SDL_Event cmdUp = key(false, SDL_SCANCODE_LGUI, KMOD_NONE);
+        mapper.handleKeyEvent(&cmd.key, true);
+        mapper.handleKeyEvent(&c.key, true);
+        mapper.handleKeyEvent(&cUp.key, true);
+        QCOMPARE(sink.sent.size(), 4);
+        QVERIFY(!mapper.handleKeyEvent(&tab.key, true));
+        QCOMPARE(sink.sent.size(), 5);
+        QCOMPARE(sink.sent[4].keyCode, VK_LWIN);
+        QVERIFY(sink.sent[4].down);
+        // Its key-up now takes the normal path
+        QVERIFY(!mapper.handleKeyEvent(&cmdUp.key, true));
+    }
+
     void captureChordNeverSendsCommand()
     {
         FakeSink sink;
@@ -1068,6 +1249,25 @@ private slots:
         QVERIFY(mapper.map("missing/x", false).isEmpty());
     }
 
+    void renamedNamesStayWithinTheSegmentLimit()
+    {
+        ReceivedPathMapper mapper;
+        QString name = QString(251, 'a') + ".txt";
+        QCOMPARE(mapper.map(name, false), name);
+        QString renamed = mapper.map(name.toUpper(), false);
+        QVERIFY(renamed.endsWith(" (2).TXT"));
+        QVERIFY(renamed.toUtf8().size() <= k_MaxPathSegment);
+        QVERIFY(isValidReceivedPath(renamed));
+
+        // Multi-byte characters are never split
+        QString wide = QString(84, QChar(0x00e9)) + QString::fromUtf8("\xf0\x9f\x98\x80") + "x";
+        QVERIFY(wide.toUtf8().size() <= k_MaxPathSegment);
+        QCOMPARE(mapper.map(wide, true), wide);
+        QString wideRenamed = mapper.map(wide.toUpper(), true);
+        QVERIFY(wideRenamed.toUtf8().size() <= k_MaxPathSegment);
+        QVERIFY(!wideRenamed.toUtf8().contains("\xef\xbf\xbd"));
+    }
+
     // Local files
 
     void manifestSkipsLinksAndSpecialFiles()
@@ -1158,6 +1358,62 @@ private slots:
         error.clear();
         QVERIFY(!replaced.open(entry, 0, 10, &error));
         QCOMPARE(error, QString(Error::IoError));
+    }
+
+    void readerRefusesASubstitutedDirectory()
+    {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("top/sub");
+        QDir(dir.path()).mkpath("elsewhere/sub");
+        for (const char* path : { "top/sub/f.txt", "elsewhere/sub/f.txt" }) {
+            QFile file(dir.filePath(path));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write("0123456789");
+        }
+
+        LocalManifest manifest;
+        QString error;
+        QVERIFY(buildManifest({ dir.filePath("top") }, 1 << 20, &manifest, &error));
+        const LocalEntry& entry = manifest.local[2];
+        QCOMPARE(manifest.entries[2].path, QString("top/sub/f.txt"));
+
+        // The directory is swapped for a link to another tree after enumeration
+        QVERIFY(QDir(dir.filePath("top")).rename("sub", "sub.old"));
+        QVERIFY(symlink(QFile::encodeName(dir.filePath("elsewhere/sub")).constData(),
+                        QFile::encodeName(dir.filePath("top/sub")).constData()) == 0);
+        EntryReader reader;
+        QVERIFY(!reader.open(entry, 0, 10, &error));
+
+        // And for a real directory holding a different file of the same name
+        QVERIFY(QFile::remove(dir.filePath("top/sub")));
+        QVERIFY(QDir(dir.filePath("elsewhere")).rename("sub", "../top/sub"));
+        EntryReader moved;
+        QVERIFY(!moved.open(entry, 0, 10, &error));
+        QCOMPARE(error, QString(Error::IoError));
+    }
+
+    void readerNeverBlocksOnAFifo()
+    {
+        QTemporaryDir dir;
+        QString path = dir.filePath("f.bin");
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("0123456789");
+        file.close();
+
+        LocalManifest manifest;
+        QString error;
+        QVERIFY(buildManifest({ path }, 100, &manifest, &error));
+
+        // A FIFO with no writer would block a plain open forever
+        QVERIFY(QFile::remove(path));
+        QVERIFY(mkfifo(QFile::encodeName(path).constData(), 0600) == 0);
+        QElapsedTimer timer;
+        timer.start();
+        EntryReader reader;
+        QVERIFY(!reader.open(manifest.local[0], 0, 10, &error));
+        QCOMPARE(error, QString(Error::IoError));
+        QVERIFY(timer.elapsed() < 1000);
     }
 
     void stagingRootWritesInsideOnly()

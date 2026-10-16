@@ -159,13 +159,13 @@ bool ChannelEngine::parseUpgradeResponse(qint64 nowMs)
 
 void ChannelEngine::handleFrame(const Frame& frame, qint64 nowMs)
 {
-    if (frame.type == MsgData) {
-        handleData(frame, nowMs);
+    if (m_State == AwaitingHelloReply && frame.type != MsgHelloReply) {
+        fail(Error::BadRequest, "Expected HELLO_REPLY");
         return;
     }
 
-    if (m_State == AwaitingHelloReply && frame.type != MsgHelloReply) {
-        fail(Error::BadRequest, "Expected HELLO_REPLY");
+    if (frame.type == MsgData) {
+        handleData(frame, nowMs);
         return;
     }
 
@@ -179,6 +179,13 @@ void ChannelEngine::handleFrame(const Frame& frame, qint64 nowMs)
     case MsgPing:
     case MsgPong:
     {
+        // Channel messages belong to stream 0; on a request stream they would act on the wrong
+        // thing (an ACK releasing a held paste, say)
+        if (frame.streamId != 0) {
+            fail(Error::BadRequest, "Channel message on a stream");
+            return;
+        }
+
         QJsonObject object;
         if (!parseJsonObject(frame.payload, &object)) {
             fail(Error::BadRequest, "Malformed control message");
@@ -292,18 +299,33 @@ void ChannelEngine::handleHelloReply(const QJsonObject& object, qint64 nowMs)
         return;
     }
 
-    HelloReply reply;
-    readString(object, "os", &reply.os);
-
-    QJsonArray formats = object.value("formats").toArray();
-    for (const QJsonValue& format : std::as_const(formats)) {
-        if (format.isString()) {
-            reply.formats.append(format.toString());
-        }
+    // Optional fields may be missing, but a field of the wrong type is a malformed HELLO_REPLY
+    QJsonValue formatsValue = object.value("formats");
+    QJsonValue policyValue = object.value("policy");
+    QJsonValue limitsValue = object.value("limits");
+    QJsonValue osValue = object.value("os");
+    if ((!formatsValue.isUndefined() && !formatsValue.isArray()) ||
+            (!policyValue.isUndefined() && !policyValue.isObject()) ||
+            (!limitsValue.isUndefined() && !limitsValue.isObject()) ||
+            (!osValue.isUndefined() && !osValue.isString())) {
+        fail(Error::BadRequest, "Malformed HELLO_REPLY");
+        return;
     }
 
-    QJsonObject policy = object.value("policy").toObject();
-    QJsonObject limits = object.value("limits").toObject();
+    HelloReply reply;
+    reply.os = osValue.toString();
+
+    const QJsonArray formats = formatsValue.toArray();
+    for (const QJsonValue& format : formats) {
+        if (!format.isString()) {
+            fail(Error::BadRequest, "Malformed HELLO_REPLY formats");
+            return;
+        }
+        reply.formats.append(format.toString());
+    }
+
+    QJsonObject policy = policyValue.toObject();
+    QJsonObject limits = limitsValue.toObject();
     QJsonObject helloLimits = m_Hello.value("limits").toObject();
     qint64 ourItem = static_cast<qint64>(helloLimits.value("max_item_size").toDouble());
     qint64 ourTransfer = static_cast<qint64>(helloLimits.value("max_transfer_size").toDouble());
@@ -430,11 +452,10 @@ void ChannelEngine::handleAnnounce(const QJsonObject& object)
 void ChannelEngine::handlePeerRequest(const Frame& frame, qint64 nowMs)
 {
     // Host streams are even, non-zero and never reused
-    if (frame.streamId == 0 || (frame.streamId & 1) != 0 || m_SeenPeerStreams.contains(frame.streamId)) {
+    if (frame.streamId == 0 || (frame.streamId & 1) != 0 || !claimPeerStream(frame.streamId)) {
         fail(Error::BadRequest, "Invalid stream id for a host request");
         return;
     }
-    m_SeenPeerStreams.insert(frame.streamId);
 
     Response response;
     response.type = frame.type;
@@ -458,6 +479,21 @@ void ChannelEngine::handlePeerRequest(const Frame& frame, qint64 nowMs)
     m_Responses.insert(frame.streamId, response);
     m_ResponseOrder.append(frame.streamId);
     m_Listener->engineRequest(frame.streamId, frame.type, request);
+}
+
+bool ChannelEngine::claimPeerStream(quint32 streamId)
+{
+    if (streamId <= m_PeerStreamFloor || m_SeenPeerStreams.contains(streamId)) {
+        return false;
+    }
+
+    // Ids below the floor are all used; only ids above a gap are remembered one by one, so a
+    // host numbering its streams in order (as Sunshine does) keeps this set empty
+    m_SeenPeerStreams.insert(streamId);
+    while (m_SeenPeerStreams.remove(m_PeerStreamFloor + 2)) {
+        m_PeerStreamFloor += 2;
+    }
+    return true;
 }
 
 void ChannelEngine::handleData(const Frame& frame, qint64 nowMs)

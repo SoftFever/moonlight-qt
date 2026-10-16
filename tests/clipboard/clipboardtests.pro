@@ -30,4 +30,5 @@ SOURCES += \
     $$CLIPBOARD/filetransfer.cpp \
     $$CLIPBOARD/pastebarrier.cpp \
     $$CLIPBOARD/protocol.cpp \
-    $$CLIPBOARD/shortcutmapper.cpp
+    $$CLIPBOARD/shortcutmapper.cpp \
+    $$CLIPBOARD/syncstate.cpp

@@ -53,11 +53,12 @@ private:
     {
         None,
         Held,      // key-down not sent yet
-        Sent,      // key-down sent ahead of another key
-        Consumed,  // turned into a Ctrl chord, never sent
+        Sent,      // key-down sent ahead of another key; the host holds Cmd
+        Consumed,  // used by a Ctrl chord; the host does not hold Cmd
     };
 
     static short virtualKeyFor(SDL_Scancode scancode);
+    short commandKeyCode() const;
     static char otherModifiers(Uint16 mod);
 
     Sink* m_Sink;

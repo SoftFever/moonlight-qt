@@ -93,7 +93,7 @@ void ClipboardWorker::channelOpened(bool hostClipboard)
         focused = m_State->focused;
     }
 
-    postToSdl(new SdlNotification { SdlNotification::ChannelOpened });
+    postToSdl(new SdlNotification(SdlNotification::ChannelOpened));
 
     m_LeaseTimer->start();
     if (focused) {

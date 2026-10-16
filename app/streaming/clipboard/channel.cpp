@@ -1,5 +1,6 @@
 #include "channel.h"
 #include "clipboardworker.h"
+#include "syncstate.h"
 
 #include <QSslSocket>
 #include <QTimer>
@@ -205,7 +206,7 @@ void ClipboardChannel::engineClosed(const QString& reason, int httpStatus)
             m_State->channelEpoch++;
             m_State->hostEpoch++;
         }
-        postToSdl(new SdlNotification { SdlNotification::ChannelClosed });
+        postToSdl(new SdlNotification(SdlNotification::ChannelClosed));
         QMetaObject::invokeMethod(m_Worker, [worker = m_Worker] {
             worker->channelClosed();
         }, Qt::QueuedConnection);
@@ -251,15 +252,8 @@ void ClipboardChannel::engineAnnounce(qint64 generation, const QList<AnnouncedFo
     }
     qInfo() << "Clipboard: host announced generation" << generation << mimes;
 
-    {
-        QMutexLocker lock(&m_State->mutex);
-        if (generation <= m_State->hostGeneration) {
-            return;
-        }
-        m_State->hostGeneration = generation;
-        m_State->hostFormats = formats;
-        m_State->hostUnpulled = true;
-        m_State->hostEpoch++;
+    if (!recordHostAnnouncement(*m_State, generation, formats)) {
+        return;
     }
 
     // Pulls of older generations are pointless now
@@ -272,47 +266,34 @@ void ClipboardChannel::engineAnnounce(qint64 generation, const QList<AnnouncedFo
 
 void ClipboardChannel::engineAnnounceAck(qint64 generation, const QString& status)
 {
-    SdlNotification* notification = nullptr;
-    {
-        QMutexLocker lock(&m_State->mutex);
-        auto it = m_State->pending.find(generation);
-        if (it == m_State->pending.end()) {
-            // Never announced, or already resolved
-            return;
-        }
-
-        bool installed = status == k_AckInstalled;
-        notification = new SdlNotification { SdlNotification::AckResolved, it->revision, installed, it->hasFiles };
-        if (installed && (m_State->syncedRevision == k_NothingSynced || it->revision > m_State->syncedRevision)) {
-            m_State->syncedRevision = it->revision;
-        }
-        if (installed) {
-            // The host now holds this client's content, which supersedes the host's own last
-            // announcement (the host sends no CLEAR to the channel it took the clipboard from)
-            m_State->hostUnpulled = false;
-            m_State->hostFormats.clear();
-        }
-        m_State->pending.erase(it);
+    AckResult result = resolveAck(*m_State, generation, status);
+    if (!result.known) {
+        // Never announced, or already resolved
+        return;
     }
 
     qInfo() << "Clipboard: host answered generation" << generation << "with" << status;
+    if (result.installed) {
+        // Pulls of the host's superseded announcement must not overwrite the Mac clipboard
+        qint64 hostGeneration;
+        {
+            QMutexLocker lock(&m_State->mutex);
+            hostGeneration = m_State->hostGeneration;
+        }
+        cancelFetchesUpTo(hostGeneration, Error::StaleGeneration);
+    }
+    SdlNotification* notification = new SdlNotification(SdlNotification::AckResolved);
+    notification->revision = result.revision;
+    notification->installed = result.installed;
+    notification->hadFiles = result.hasFiles;
     postToSdl(notification);
 }
 
 void ClipboardChannel::engineClear(qint64 generation)
 {
     qInfo() << "Clipboard: host cleared generation" << generation;
-    {
-        QMutexLocker lock(&m_State->mutex);
-        if (generation < m_State->hostGeneration) {
-            return;
-        }
-
-        // The host no longer holds what this client gave it (emptied, or another client owns it)
-        m_State->syncedRevision = k_NothingSynced;
-        m_State->hostUnpulled = false;
-        m_State->hostFormats.clear();
-        m_State->hostEpoch++;
+    if (!recordHostClear(*m_State, generation)) {
+        return;
     }
 
     // Pulls of the cleared generation can only fail now
@@ -553,34 +534,12 @@ void ClipboardChannel::finishFetch(Fetch* fetch)
 
 void ClipboardChannel::announce(qint64 revision, const QStringList& formats)
 {
-    qint64 generation;
+    // Checked when the announcement is published, not when the pasteboard was read: a stream
+    // that lost focus meanwhile must not replace its host's clipboard
     QStringList announced;
-    {
-        QMutexLocker lock(&m_State->mutex);
-        if (!m_State->open || !m_State->clientToHost ||
-                m_State->syncedRevision == revision || m_State->pendingCovers(revision)) {
-            return;
-        }
-
-        bool hasFiles = false;
-        for (const QString& format : formats) {
-            if (!m_State->formats.contains(format)) {
-                continue;
-            }
-            if (format == Mime::Files) {
-                if (!m_State->files) {
-                    continue;
-                }
-                hasFiles = true;
-            }
-            announced.append(format);
-        }
-
-        generation = m_State->nextGeneration++;
-        m_State->pending.insert(generation, { revision, hasFiles });
-        m_State->currentGeneration = generation;
-        m_State->currentRevision = revision;
-        m_State->currentFormats = announced;
+    qint64 generation = recordAnnouncement(*m_State, revision, formats, &announced);
+    if (generation == 0) {
+        return;
     }
 
     qInfo() << "Clipboard: announcing generation" << generation << "for revision" << revision << announced;

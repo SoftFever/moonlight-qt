@@ -9,6 +9,8 @@
 #include <QDateTime>
 #include <QDir>
 #include <QThread>
+
+#include <atomic>
 #include <QtDebug>
 
 #include <errno.h>
@@ -20,8 +22,18 @@ static const int k_ThreadJoinTimeoutMs = 3000;
 
 static const qint64 k_ClientMaxItemSize = 64LL * 1024 * 1024;
 
+static std::atomic<bool> s_SdlLoopRunning { false };
+
+// The latest notice shown; only the SDL thread touches it
+static quint32 s_NoticeSerial;
+
 void Clipboard::postToSdl(SdlNotification* notification)
 {
+    if (!s_SdlLoopRunning) {
+        delete notification;
+        return;
+    }
+
     SDL_Event event = {};
     event.type = SDL_USEREVENT;
     event.user.code = SDL_CODE_CLIPBOARD;
@@ -31,23 +43,53 @@ void Clipboard::postToSdl(SdlNotification* notification)
     }
 }
 
+// Takes clipboard notifications nobody will handle out of SDL's queue
+static void drainSdlNotifications()
+{
+    SDL_Event events[32];
+    QList<SDL_Event> others;
+    int count;
+    while ((count = SDL_PeepEvents(events, 32, SDL_GETEVENT, SDL_USEREVENT, SDL_USEREVENT)) > 0) {
+        for (int i = 0; i < count; i++) {
+            if (events[i].user.code == SDL_CODE_CLIPBOARD) {
+                delete static_cast<SdlNotification*>(events[i].user.data1);
+            }
+            else {
+                others.append(events[i]);
+            }
+        }
+    }
+    for (SDL_Event& event : others) {
+        SDL_PushEvent(&event);
+    }
+}
+
+void Clipboard::setSdlLoopRunning(bool running)
+{
+    s_SdlLoopRunning = running;
+    if (running) {
+        // Hide timers left from an earlier stream can no longer match
+        s_NoticeSerial++;
+    }
+    else {
+        drainSdlNotifications();
+    }
+}
+
 void Clipboard::showNotice(const QString& text, int durationMs)
 {
     qInfo() << "Clipboard notice:" << text;
 
-    SdlNotification* notification = new SdlNotification { SdlNotification::Notice };
+    SdlNotification* notification = new SdlNotification(SdlNotification::Notice);
     notification->text = text;
     notification->durationMs = durationMs;
     postToSdl(notification);
 }
 
-// The latest notice shown; only the SDL thread touches it
-static quint32 s_NoticeSerial;
-
 static Uint32 postHideNotice(Uint32, void* param)
 {
     // SDL's timer thread: hand the hide back to the SDL thread
-    SdlNotification* notification = new SdlNotification { SdlNotification::HideNotice };
+    SdlNotification* notification = new SdlNotification(SdlNotification::HideNotice);
     notification->serial = static_cast<quint32>(reinterpret_cast<uintptr_t>(param));
     postToSdl(notification);
     return 0;
@@ -164,6 +206,9 @@ ClipboardSession::~ClipboardSession()
         // reference each other, so both are left to the process exit that follows the stream
         qWarning() << "Clipboard threads did not stop in time; leaving them to process exit";
     }
+
+    // Anything the threads posted before they stopped
+    drainSdlNotifications();
 }
 
 bool ClipboardSession::filterInput(const SDL_Event& event)
@@ -197,6 +242,7 @@ void ClipboardSession::handleNotification(void* payload)
 
 void ClipboardSession::focusChanged(bool focused)
 {
+
 
     qInfo() << "Clipboard: stream window" << (focused ? "gained" : "lost") << "focus";
     {
