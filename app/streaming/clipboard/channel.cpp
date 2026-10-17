@@ -1,5 +1,4 @@
 #include "channel.h"
-#include "clipboardworker.h"
 #include "syncstate.h"
 
 #include <QSslSocket>
@@ -168,9 +167,14 @@ void ClipboardChannel::engineOpened(const HelloReply& reply)
     // the barrier never acts on a half-initialised channel. Queued calls keep their order, so
     // this reaches the worker before the host's first ANNOUNCE.
     bool hostClipboard = reply.hostClipboard;
-    QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, hostClipboard] {
-        worker->channelOpened(hostClipboard);
+    QMetaObject::invokeMethod(m_Client->receiver(), [client = m_Client, hostClipboard] {
+        client->channelOpened(hostClipboard);
     }, Qt::QueuedConnection);
+    for (RequestSink* sink : std::as_const(m_ExtraSinks)) {
+        QMetaObject::invokeMethod(sink->receiver(), [sink, hostClipboard] {
+            sink->channelOpened(hostClipboard);
+        }, Qt::QueuedConnection);
+    }
 }
 
 void ClipboardChannel::engineClosed(const QString& reason, int httpStatus)
@@ -188,9 +192,10 @@ void ClipboardChannel::engineClosed(const QString& reason, int httpStatus)
         finishFetch(m_Fetches.first());
     }
     for (auto it = m_ForwardStreams.cbegin(); it != m_ForwardStreams.cend(); ++it) {
-        Token token = it.value();
-        QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, token] {
-            worker->requestError(token, Error::IoError);
+        RequestSink* sink = it.value().sink;
+        Token token = it.value().token;
+        QMetaObject::invokeMethod(sink->receiver(), [sink, token] {
+            sink->requestError(token, Error::IoError);
         }, Qt::QueuedConnection);
     }
     m_ForwardStreams.clear();
@@ -207,9 +212,14 @@ void ClipboardChannel::engineClosed(const QString& reason, int httpStatus)
             m_State->hostEpoch++;
         }
         postToSdl(new SdlNotification(SdlNotification::ChannelClosed));
-        QMetaObject::invokeMethod(m_Worker, [worker = m_Worker] {
-            worker->channelClosed();
+        QMetaObject::invokeMethod(m_Client->receiver(), [client = m_Client] {
+            client->channelClosed();
         }, Qt::QueuedConnection);
+        for (RequestSink* sink : std::as_const(m_ExtraSinks)) {
+            QMetaObject::invokeMethod(sink->receiver(), [sink] {
+                sink->channelClosed();
+            }, Qt::QueuedConnection);
+        }
     }
 
     // The engine is still on the call stack; the socket goes once the ERROR it queued is out
@@ -259,8 +269,8 @@ void ClipboardChannel::engineAnnounce(qint64 generation, const QList<AnnouncedFo
     // Pulls of older generations are pointless now
     cancelFetchesUpTo(generation - 1, Error::StaleGeneration);
 
-    QMetaObject::invokeMethod(m_Worker, [worker = m_Worker] {
-        worker->hostAnnounced();
+    QMetaObject::invokeMethod(m_Client->receiver(), [client = m_Client] {
+        client->hostAnnounced();
     }, Qt::QueuedConnection);
 }
 
@@ -326,12 +336,12 @@ void ClipboardChannel::engineRequest(quint32 streamId, quint16 type, const QJson
     qint64 epoch = m_State->channelEpoch;
 
     if (type == MsgGetFileList || type == MsgGetFile) {
-        QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, epoch, streamId, type, request] {
+        QMetaObject::invokeMethod(m_Client->receiver(), [client = m_Client, epoch, streamId, type, request] {
             if (type == MsgGetFileList) {
-                worker->serveFileList(epoch, streamId, request);
+                client->serveFileList(epoch, streamId, request);
             }
             else {
-                worker->serveFile(epoch, streamId, request);
+                client->serveFile(epoch, streamId, request);
             }
         }, Qt::QueuedConnection);
         return;
@@ -372,34 +382,34 @@ void ClipboardChannel::engineRequest(quint32 streamId, quint16 type, const QJson
         maxTransferSize = m_State->maxTransferSize;
     }
 
-    QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, epoch, streamId, type, revision, mime, maxItemSize, maxTransferSize] {
+    QMetaObject::invokeMethod(m_Client->receiver(), [client = m_Client, epoch, streamId, type, revision, mime, maxItemSize, maxTransferSize] {
         if (type == MsgGet) {
-            worker->serveGet(epoch, streamId, revision, mime, maxItemSize);
+            client->serveGet(epoch, streamId, revision, mime, maxItemSize);
         }
         else {
-            worker->serveLock(epoch, streamId, revision, maxTransferSize);
+            client->serveLock(epoch, streamId, revision, maxTransferSize);
         }
     }, Qt::QueuedConnection);
 }
 
 void ClipboardChannel::engineUnlock(qint64 lease)
 {
-    QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, lease] {
-        worker->unlock(lease);
+    QMetaObject::invokeMethod(m_Client->receiver(), [client = m_Client, lease] {
+        client->unlock(lease);
     }, Qt::QueuedConnection);
 }
 
 void ClipboardChannel::engineRequestCancelled(quint32 streamId)
 {
-    QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, streamId] {
-        worker->cancelServe(streamId);
+    QMetaObject::invokeMethod(m_Client->receiver(), [client = m_Client, streamId] {
+        client->cancelServe(streamId);
     }, Qt::QueuedConnection);
 }
 
 void ClipboardChannel::engineWantData(quint32 streamId)
 {
-    QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, streamId] {
-        worker->wantData(streamId);
+    QMetaObject::invokeMethod(m_Client->receiver(), [client = m_Client, streamId] {
+        client->wantData(streamId);
     }, Qt::QueuedConnection);
 }
 
@@ -446,13 +456,13 @@ void ClipboardChannel::engineResponseData(quint32 streamId, const QByteArray& da
         return;
     }
 
-    Token token = it.value();
+    Forward forward = it.value();
     if (end) {
         m_ForwardStreams.remove(streamId);
-        m_TokenStreams.remove(token);
+        m_TokenStreams.remove(SinkToken(forward.sink, forward.token));
     }
-    QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, token, data, end] {
-        worker->requestData(token, data, end);
+    QMetaObject::invokeMethod(forward.sink->receiver(), [sink = forward.sink, token = forward.token, data, end] {
+        sink->requestData(token, data, end);
     }, Qt::QueuedConnection);
 }
 
@@ -463,11 +473,11 @@ void ClipboardChannel::engineLockReply(quint32 streamId, const QJsonObject& repl
         return;
     }
 
-    Token token = it.value();
+    Forward forward = it.value();
     m_ForwardStreams.remove(streamId);
-    m_TokenStreams.remove(token);
-    QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, token, reply] {
-        worker->requestLockReply(token, reply);
+    m_TokenStreams.remove(SinkToken(forward.sink, forward.token));
+    QMetaObject::invokeMethod(forward.sink->receiver(), [sink = forward.sink, token = forward.token, reply] {
+        sink->requestLockReply(token, reply);
     }, Qt::QueuedConnection);
 }
 
@@ -485,11 +495,11 @@ void ClipboardChannel::engineResponseError(quint32 streamId, const QString& code
     }
 
     qInfo() << "Clipboard: host request failed:" << code << message;
-    Token token = it.value();
+    Forward forward = it.value();
     m_ForwardStreams.remove(streamId);
-    m_TokenStreams.remove(token);
-    QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, token, code] {
-        worker->requestError(token, code);
+    m_TokenStreams.remove(SinkToken(forward.sink, forward.token));
+    QMetaObject::invokeMethod(forward.sink->receiver(), [sink = forward.sink, token = forward.token, code] {
+        sink->requestError(token, code);
     }, Qt::QueuedConnection);
 }
 
@@ -527,8 +537,8 @@ void ClipboardChannel::finishFetch(Fetch* fetch)
     QString error = data.isEmpty() || fetch->error == Error::TooLarge ? fetch->error : QString();
     delete fetch;
 
-    QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, token, data, error] {
-        worker->formatsFetched(token, data, error);
+    QMetaObject::invokeMethod(m_Client->receiver(), [client = m_Client, token, data, error] {
+        client->formatsFetched(token, data, error);
     }, Qt::QueuedConnection);
 }
 
@@ -547,9 +557,9 @@ void ClipboardChannel::announce(qint64 revision, const QStringList& formats)
     flush();
 }
 
-void ClipboardChannel::sendAck(qint64 generation, const QString& status)
+void ClipboardChannel::sendAck(qint64 generation, const QString& status, qint64 epoch)
 {
-    if (m_Engine) {
+    if (m_Engine && (epoch < 0 || epoch == m_State->channelEpoch)) {
         m_Engine->sendAnnounceAck(generation, status);
         flush();
     }
@@ -591,7 +601,8 @@ void ClipboardChannel::fetchFormats(Token token, qint64 generation, const QStrin
     flush();
 }
 
-void ClipboardChannel::openRequest(Token token, quint16 type, const QJsonObject& request, qint64 maxBytes, qint64 exactLength)
+void ClipboardChannel::openRequest(RequestSink* sink, Token token, quint16 type, const QJsonObject& request,
+                                   qint64 maxBytes, qint64 exactLength)
 {
     quint32 streamId = 0;
     if (m_Engine && m_Engine->state() == ChannelEngine::Open) {
@@ -599,20 +610,20 @@ void ClipboardChannel::openRequest(Token token, quint16 type, const QJsonObject&
     }
 
     if (streamId == 0) {
-        QMetaObject::invokeMethod(m_Worker, [worker = m_Worker, token] {
-            worker->requestError(token, Error::IoError);
+        QMetaObject::invokeMethod(sink->receiver(), [sink, token] {
+            sink->requestError(token, Error::IoError);
         }, Qt::QueuedConnection);
         return;
     }
 
-    m_ForwardStreams.insert(streamId, token);
-    m_TokenStreams.insert(token, streamId);
+    m_ForwardStreams.insert(streamId, { sink, token });
+    m_TokenStreams.insert(SinkToken(sink, token), streamId);
     flush();
 }
 
-void ClipboardChannel::cancelRequest(Token token)
+void ClipboardChannel::cancelRequest(RequestSink* sink, Token token)
 {
-    quint32 streamId = m_TokenStreams.take(token);
+    quint32 streamId = m_TokenStreams.take(SinkToken(sink, token));
     if (streamId != 0) {
         m_ForwardStreams.remove(streamId);
         m_Engine->cancelRequest(streamId);
@@ -620,9 +631,9 @@ void ClipboardChannel::cancelRequest(Token token)
     }
 }
 
-void ClipboardChannel::consumed(Token token, qint64 bytes)
+void ClipboardChannel::consumed(RequestSink* sink, Token token, qint64 bytes)
 {
-    quint32 streamId = m_TokenStreams.value(token);
+    quint32 streamId = m_TokenStreams.value(SinkToken(sink, token));
     if (streamId != 0 && m_Engine) {
         m_Engine->grantCredit(streamId, bytes);
         flush();

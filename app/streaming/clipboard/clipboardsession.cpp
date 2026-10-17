@@ -1,5 +1,6 @@
 #include "clipboardsession.h"
 #include "clipboardworker.h"
+#include "fileproviderbridge.h"
 #include "pasteboard.h"
 
 #include "backend/identitymanager.h"
@@ -167,8 +168,25 @@ ClipboardSession::ClipboardSession(NvComputer* computer, const Options& options,
 
     m_Channel = new ClipboardChannel(m_State, target);
     m_Worker = new ClipboardWorker(m_State);
-    m_Channel->setWorker(m_Worker);
+    m_Channel->setClient(m_Worker);
     m_Worker->setChannel(m_Channel);
+
+    // Host file copies become items in Finder that a normal paste copies, when host files may
+    // come to this Mac at all
+    if (options.hostToClient && options.files) {
+        m_Bridge = new FileProviderBridge(m_State, computer->name);
+        m_Bridge->setChannel(m_Channel);
+        m_Bridge->setWorker(m_Worker);
+        m_Channel->addSink(m_Bridge);
+        m_Worker->setBridge(m_Bridge);
+        m_BridgeThread = new QThread();
+        m_BridgeThread->setObjectName("ClipboardFileProvider");
+        m_Bridge->moveToThread(m_BridgeThread);
+        m_BridgeThread->start();
+        QMetaObject::invokeMethod(m_Bridge, [bridge = m_Bridge] {
+            bridge->start();
+        }, Qt::QueuedConnection);
+    }
 
     m_ChannelThread = new QThread();
     m_ChannelThread->setObjectName("ClipboardChannel");
@@ -190,7 +208,17 @@ ClipboardSession::~ClipboardSession()
     m_State->stopping = true;
     m_Barrier.channelClosed();
 
-    // Each object releases what belongs to its thread and then ends that thread's loop
+    // Each object releases what belongs to its thread and then ends that thread's loop. The
+    // bridge goes first, so its withdrawals reach the extension while the channel still answers
+    // requests in flight.
+    bool bridgeDone = true;
+    if (m_Bridge != nullptr) {
+        QMetaObject::invokeMethod(m_Bridge, [bridge = m_Bridge] {
+            bridge->stop();
+            QThread::currentThread()->quit();
+        }, Qt::QueuedConnection);
+        bridgeDone = m_BridgeThread->wait(k_ThreadJoinTimeoutMs);
+    }
     QMetaObject::invokeMethod(m_Channel, [channel = m_Channel] {
         channel->stop();
         QThread::currentThread()->quit();
@@ -203,11 +231,13 @@ ClipboardSession::~ClipboardSession()
     bool channelDone = m_ChannelThread->wait(k_ThreadJoinTimeoutMs);
     bool workerDone = m_WorkerThread->wait(k_ThreadJoinTimeoutMs);
 
-    if (channelDone && workerDone) {
+    if (channelDone && workerDone && bridgeDone) {
         delete m_Channel;
         delete m_Worker;
+        delete m_Bridge;
         delete m_ChannelThread;
         delete m_WorkerThread;
+        delete m_BridgeThread;
     }
     else {
         // A thread stuck in a native call (such as a pasteboard prompt) keeps its objects; they
@@ -250,6 +280,10 @@ void ClipboardSession::handleNotification(void* payload)
 
 void ClipboardSession::focusChanged(bool focused)
 {
+
+
+
+
 
 
     qInfo() << "Clipboard: stream window" << (focused ? "gained" : "lost") << "focus";

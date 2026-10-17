@@ -262,21 +262,28 @@ macx {
         streaming/clipboard/channelengine.cpp \
         streaming/clipboard/clipboardsession.cpp \
         streaming/clipboard/clipboardworker.cpp \
+        streaming/clipboard/fileprovider_mac.mm \
         streaming/clipboard/filetransfer.cpp \
         streaming/clipboard/pastebarrier.cpp \
         streaming/clipboard/pasteboard_mac.mm \
         streaming/clipboard/protocol.cpp \
+        streaming/clipboard/providerpublisher.cpp \
         streaming/clipboard/syncstate.cpp
+    LIBS += -framework FileProvider
     HEADERS += \
         streaming/clipboard/channel.h \
+        streaming/clipboard/channelclient.h \
         streaming/clipboard/channelengine.h \
         streaming/clipboard/clipboardsession.h \
         streaming/clipboard/clipboardstate.h \
         streaming/clipboard/clipboardworker.h \
+        streaming/clipboard/fileproviderbridge.h \
         streaming/clipboard/filetransfer.h \
         streaming/clipboard/pastebarrier.h \
         streaming/clipboard/pasteboard.h \
         streaming/clipboard/protocol.h \
+        streaming/clipboard/providerprotocol.h \
+        streaming/clipboard/providerpublisher.h \
         streaming/clipboard/syncstate.h
 }
 
@@ -604,6 +611,18 @@ macx {
     APP_BUNDLE_PLIST.path = Contents
 
     QMAKE_BUNDLE_DATA += APP_BUNDLE_RESOURCES APP_BUNDLE_PLIST
+
+    # The File Provider extension built by fileprovider/, copied file by file so that make
+    # copies it again whenever it is rebuilt
+    APPEX = $$OUT_PWD/../fileprovider/MoonlightFileProvider.appex/Contents
+    APPEX_PATH = Contents/PlugIns/MoonlightFileProvider.appex/Contents
+    APPEX_EXECUTABLE.files = $$APPEX/MacOS/MoonlightFileProvider
+    APPEX_EXECUTABLE.path = $$APPEX_PATH/MacOS
+    APPEX_PLIST.files = $$APPEX/Info.plist
+    APPEX_PLIST.path = $$APPEX_PATH
+    APPEX_SIGNATURE.files = $$APPEX/_CodeSignature/CodeResources
+    APPEX_SIGNATURE.path = $$APPEX_PATH/_CodeSignature
+    QMAKE_BUNDLE_DATA += APPEX_EXECUTABLE APPEX_PLIST APPEX_SIGNATURE
 
     !disable-prebuilts {
         APP_BUNDLE_FRAMEWORKS.files = $$files(../libs/mac/Frameworks/*.framework, true) $$files(../libs/mac/lib/*.dylib, true)

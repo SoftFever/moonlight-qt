@@ -1,14 +1,20 @@
 #include <QtTest>
 
+#include <QElapsedTimer>
 #include <QJsonArray>
+#include <QSslKey>
+#include <QSslServer>
 #include <QTemporaryDir>
 
 #include <Limelight.h>
 
+#include "channel.h"
 #include "channelengine.h"
 #include "filetransfer.h"
 #include "pastebarrier.h"
 #include "protocol.h"
+#include "providerpublisher.h"
+#include "providertree.h"
 #include "shortcutmapper.h"
 #include "syncstate.h"
 
@@ -191,11 +197,1583 @@ const short VK_LWIN = static_cast<short>(0x5B | 0x8000);
 
 }
 
+
+namespace FP = Clipboard::Provider;
+
+static std::string lowerFold(const std::string& s)
+{
+    return QString::fromStdString(s).normalized(QString::NormalizationForm_C).toCaseFolded().toStdString();
+}
+
+static FP::Entry fileEntry(const std::string& path, int64_t size = 10)
+{
+    FP::Entry entry;
+    entry.path = path;
+    entry.size = size;
+    entry.mtime = 1700000000;
+    return entry;
+}
+
+static FP::Entry dirEntry(const std::string& path)
+{
+    FP::Entry entry;
+    entry.path = path;
+    entry.dir = true;
+    entry.mtime = 1700000000;
+    return entry;
+}
+
+static std::vector<FP::Entry> sampleEntries()
+{
+    return { fileEntry("a.txt", 5), dirEntry("dir"), fileEntry("dir/b.txt", 7), dirEntry("dir/sub"),
+             fileEntry("dir/sub/c.bin", 9) };
+}
+
+// Every item reachable from a container through all of its pages
+static QStringList allChildren(const FP::Tree& tree, const std::string& container)
+{
+    QStringList ids;
+    std::string cursor;
+    do {
+        FP::Page page;
+        if (!tree.children(container, cursor, &page)) {
+            return { "<not a container>" };
+        }
+        for (const FP::ItemInfo& info : page.items) {
+            ids.append(QString::fromStdString(info.id));
+        }
+        cursor = page.nextCursor;
+    } while (!cursor.empty());
+    return ids;
+}
+
+static QStringList allWorkingSet(const FP::Tree& tree)
+{
+    QStringList ids;
+    std::string cursor;
+    do {
+        FP::Page page;
+        tree.workingSet(cursor, &page);
+        for (const FP::ItemInfo& info : page.items) {
+            ids.append(QString::fromStdString(info.id));
+        }
+        cursor = page.nextCursor;
+    } while (!cursor.empty());
+    return ids;
+}
+
+
+// Drives a ProviderPublisher with a scripted channel, extension and pasteboard
+struct PublisherHarness
+{
+    struct Sent
+    {
+        Token token;
+        quint16 type;
+        QJsonObject request;
+        qint64 maxBytes;
+        qint64 exactLength;
+    };
+
+    qint64 now = 1000000;
+    qint64 changeCount = 1;
+    qint64 channelEpoch = 1;
+    qint64 hostGeneration = 1;
+    bool hostHasFiles = true;
+    qint64 freeBytes = 1LL << 40;
+    bool writeFails = false;
+    bool resolveOk = true;
+    QString publishError;
+    bool retireAccepts = true;
+
+    QList<Sent> sent;
+    QList<Token> cancelled;
+    QList<qint64> unlocked;
+    qint64 consumedBytes = 0;
+    QList<ProviderPublisher::PublicationData> published;
+    QStringList retired;
+    QStringList withdrawn;
+    QHash<qint64, QByteArray> written;
+    QMap<qint64, QString> replies;
+    QHash<qint64, qint64> progress;
+    QList<ProviderPublisher::Outcome> outcomes;
+    std::unique_ptr<ProviderPublisher> publisher;
+
+    PublisherHarness()
+    {
+        ProviderPublisher::Environment env;
+        env.nowMs = [this] { return now; };
+        env.changeCount = [this] { return changeCount; };
+        env.hostFiles = [this](qint64* epoch, qint64* generation) {
+            *epoch = channelEpoch;
+            *generation = hostGeneration;
+            return hostHasFiles;
+        };
+        env.channelEpoch = [this] { return channelEpoch; };
+        env.openRequest = [this](Token token, quint16 type, const QJsonObject& request, qint64 maxBytes, qint64 exactLength) {
+            sent.append({ token, type, request, maxBytes, exactLength });
+        };
+        env.cancelRequest = [this](Token token) { cancelled.append(token); };
+        env.consumed = [this](Token, qint64 bytes) { consumedBytes += bytes; };
+        env.unlock = [this](qint64 lease) { unlocked.append(lease); };
+        env.publish = [this](const ProviderPublisher::PublicationData& data, std::function<void(const QString&)> done) {
+            published.append(data);
+            done(publishError);
+        };
+        env.retire = [this](const QString& id, std::function<void(bool)> done) {
+            retired.append(id);
+            done(retireAccepts);
+        };
+        env.withdraw = [this](const QString& id) { withdrawn.append(id); };
+        env.writeProgress = [this](qint64 requestId, qint64 bytes) { progress[requestId] = bytes; };
+        env.resolve = [this](const QString& id, const QStringList& itemIds, std::function<void(const QStringList&)> done) {
+            QStringList paths;
+            for (const QString& item : itemIds) {
+                paths.append("/fp/" + item);
+            }
+            done(resolveOk ? paths : QStringList());
+            Q_UNUSED(id);
+        };
+        env.freeBytes = [this] { return freeBytes; };
+        env.writeContent = [this](qint64 requestId, const QByteArray& data) {
+            written[requestId].append(data);
+            return !writeFails;
+        };
+        env.replyContent = [this](qint64 requestId, const QString& error) {
+            QVERIFY2(!replies.contains(requestId), "a content request was answered twice");
+            replies.insert(requestId, error);
+        };
+        env.published = [this](const ProviderPublisher::Outcome& outcome) { outcomes.append(outcome); };
+        publisher = std::make_unique<ProviderPublisher>(env);
+    }
+
+    Sent last() const { return sent.last(); }
+
+    static QByteArray manifest(const QList<ManifestEntry>& entries)
+    {
+        QByteArray list;
+        for (const ManifestEntry& entry : entries) {
+            list += encodeManifestEntry(entry);
+        }
+        return list;
+    }
+
+    static QList<ManifestEntry> sampleFiles(qint64 size = 100)
+    {
+        auto entry = [](qint64 index, const QString& path, qint64 size, bool dir) {
+            ManifestEntry e;
+            e.index = index;
+            e.path = path;
+            e.size = size;
+            e.mtime = 1700000000;
+            e.dir = dir;
+            return e;
+        };
+        return { entry(0, "a.txt", size, false), entry(1, "dir", 0, true), entry(2, "dir/b.txt", size * 2, false) };
+    }
+
+    // Answers the LOCK and the file list a publication starts with
+    void answerLockAndList(qint64 lease, const QList<ManifestEntry>& entries)
+    {
+        qint64 total = 0;
+        for (const ManifestEntry& entry : entries) {
+            total += entry.dir ? 0 : entry.size;
+        }
+        Sent lock = last();
+        QCOMPARE(lock.type, quint16(MsgLock));
+        publisher->requestLockReply(lock.token, QJsonObject {
+            { "lease", static_cast<double>(lease) }, { "count", static_cast<double>(entries.size()) },
+            { "total_bytes", static_cast<double>(total) } });
+        Sent list = last();
+        QCOMPARE(list.type, quint16(MsgGetFileList));
+        QCOMPARE(list.request.value("lease").toInteger(), lease);
+        publisher->requestData(list.token, manifest(entries), true);
+    }
+
+    // Publishes host files and returns the publication id ("" when not published)
+    QString publish(qint64 generation, qint64 lease, const QList<ManifestEntry>& entries)
+    {
+        publisher->publishGeneration(1, channelEpoch, generation, 1LL << 40, "folder");
+        answerLockAndList(lease, entries);
+        return outcomes.isEmpty() || !outcomes.last().published ? QString() : outcomes.last().publicationId;
+    }
+
+    QList<Sent> sentOfType(quint16 type) const
+    {
+        QList<Sent> result;
+        for (const Sent& s : sent) {
+            if (s.type == type) {
+                result.append(s);
+            }
+        }
+        return result;
+    }
+};
+
+
+// The host end of a clipboard channel, played by the test over a local TLS server
+class ScriptedHost : public QObject
+{
+public:
+    QSslServer server;
+    QSslSocket* socket = nullptr;
+    int connections = 0;
+    QList<Frame> frames;
+
+    ScriptedHost()
+    {
+        QFile certFile(TEST_DATA_DIR "/host-cert.pem");
+        QFile keyFile(TEST_DATA_DIR "/host-key.pem");
+        QVERIFY(certFile.open(QIODevice::ReadOnly));
+        QVERIFY(keyFile.open(QIODevice::ReadOnly));
+        certificate = QSslCertificate(&certFile, QSsl::Pem);
+        QSslConfiguration config = QSslConfiguration::defaultConfiguration();
+        config.setLocalCertificate(certificate);
+        config.setPrivateKey(QSslKey(&keyFile, QSsl::Rsa, QSsl::Pem));
+        config.setPeerVerifyMode(QSslSocket::VerifyNone);
+        server.setSslConfiguration(config);
+        server.listen(QHostAddress::LocalHost);
+
+        // A QSslServer offers a connection once its TLS handshake is done
+        connect(&server, &QTcpServer::pendingConnectionAvailable, this, [this] {
+            socket = qobject_cast<QSslSocket*>(server.nextPendingConnection());
+            connections++;
+            upgraded = false;
+            pending.clear();
+            decoder = std::make_unique<FrameDecoder>();
+            frames.clear();
+            connect(socket, &QSslSocket::readyRead, this, [this, current = socket] {
+                if (current == socket) {
+                    read();
+                }
+            });
+            read();
+        });
+    }
+
+    QSslCertificate certificate;
+
+    void send(const QByteArray& bytes) { socket->write(bytes); }
+
+    bool has(quint16 type) const
+    {
+        for (const Frame& frame : frames) {
+            if (frame.type == type) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Takes the first frame of the type the client has sent and the host has not yet handled
+    bool take(quint16 type, Frame* frame)
+    {
+        for (int i = 0; i < frames.size(); i++) {
+            if (frames[i].type == type) {
+                *frame = frames.takeAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void drop()
+    {
+        socket->abort();
+    }
+
+private:
+    void read()
+    {
+        QByteArray bytes = socket->readAll();
+        if (!upgraded) {
+            pending += bytes;
+            int end = pending.indexOf("\r\n\r\n");
+            if (end < 0) {
+                return;
+            }
+            upgraded = true;
+            bytes = pending.mid(end + 4);
+            socket->write(upgradeOk());
+        }
+        decoder->append(bytes);
+        Frame frame;
+        while (decoder->next(&frame) == FrameDecoder::FrameReady) {
+            if (frame.type == MsgPing) {
+                socket->write(hostFrame(MsgPong, 0, json(frame)));
+                continue;
+            }
+            frames.append(frame);
+        }
+    }
+
+    bool upgraded = false;
+    QByteArray pending;
+    std::unique_ptr<FrameDecoder> decoder = std::make_unique<FrameDecoder>();
+};
+
+// Stands in for the worker: records what the channel hands it, and marks the channel open as
+// the worker does
+class RecordingClient : public QObject, public ChannelClient
+{
+public:
+    explicit RecordingClient(std::shared_ptr<SharedState> state)
+        : state(std::move(state)) {}
+
+    std::shared_ptr<SharedState> state;
+    int opened = 0;
+    int closed = 0;
+    int announced = 0;
+    QHash<Token, QJsonObject> lockReplies;
+    QHash<Token, QString> errors;
+
+    QObject* receiver() override { return this; }
+    void requestData(Token, const QByteArray&, bool) override {}
+    void requestLockReply(Token token, const QJsonObject& reply) override { lockReplies.insert(token, reply); }
+    void requestError(Token token, const QString& code) override { errors.insert(token, code); }
+    void channelOpened(bool) override
+    {
+        QMutexLocker lock(&state->mutex);
+        state->open = true;
+        opened++;
+    }
+    void channelClosed() override { closed++; }
+    void hostAnnounced() override { announced++; }
+    void serveGet(qint64, quint32, qint64, const QString&, qint64) override {}
+    void serveLock(qint64, quint32, qint64, qint64) override {}
+    void serveFileList(qint64, quint32, const QJsonObject&) override {}
+    void serveFile(qint64, quint32, const QJsonObject&) override {}
+    void cancelServe(quint32) override {}
+    void wantData(quint32) override {}
+    void unlock(qint64) override {}
+    void formatsFetched(Token, const QHash<QString, QByteArray>&, const QString&) override {}
+};
+
+// Stands in for the File Provider bridge: a real ProviderPublisher wired to the channel the way
+// the bridge wires it, with the extension and Finder faked
+class PublisherSink : public QObject, public RequestSink
+{
+public:
+    std::unique_ptr<ProviderPublisher> publisher;
+    QList<ProviderPublisher::Outcome> outcomes;
+    QMap<qint64, QString> replies;
+    QHash<qint64, QByteArray> contents;
+    QStringList errorsSeen;
+    int closed = 0;
+
+    PublisherSink(ClipboardChannel* channel, std::shared_ptr<SharedState> state)
+    {
+        clock.start();
+        ProviderPublisher::Environment env;
+        env.nowMs = [this] { return clock.elapsed(); };
+        env.changeCount = [] { return qint64(1); };
+        env.hostFiles = [state](qint64* channelEpoch, qint64* generation) {
+            QMutexLocker lock(&state->mutex);
+            bool hasFiles = false;
+            for (const AnnouncedFormat& format : std::as_const(state->hostFormats)) {
+                hasFiles |= format.mime == Mime::Files;
+            }
+            *channelEpoch = state->channelEpoch;
+            *generation = state->hostGeneration;
+            return state->open && hasFiles;
+        };
+        env.channelEpoch = [state] { return static_cast<qint64>(state->channelEpoch); };
+        env.openRequest = [this, channel](Token token, quint16 type, const QJsonObject& request, qint64 maxBytes, qint64 exactLength) {
+            channel->openRequest(this, token, type, request, maxBytes, exactLength);
+        };
+        env.cancelRequest = [this, channel](Token token) { channel->cancelRequest(this, token); };
+        env.consumed = [this, channel](Token token, qint64 bytes) { channel->consumed(this, token, bytes); };
+        env.unlock = [channel](qint64 lease) { channel->sendUnlock(lease); };
+        env.publish = [](const ProviderPublisher::PublicationData&, std::function<void(const QString&)> done) { done(QString()); };
+        env.retire = [](const QString&, std::function<void(bool)> done) { done(true); };
+        env.withdraw = [](const QString&) {};
+        env.writeProgress = [](qint64, qint64) {};
+        env.resolve = [](const QString&, const QStringList& itemIds, std::function<void(const QStringList&)> done) { done(itemIds); };
+        env.freeBytes = [] { return qint64(1) << 40; };
+        env.writeContent = [this](qint64 requestId, const QByteArray& data) {
+            contents[requestId].append(data);
+            return true;
+        };
+        env.replyContent = [this](qint64 requestId, const QString& error) { replies.insert(requestId, error); };
+        env.published = [this](const ProviderPublisher::Outcome& outcome) { outcomes.append(outcome); };
+        publisher = std::make_unique<ProviderPublisher>(env);
+
+        // The bridge ticks once a second; faster here to keep the test short
+        connect(&ticker, &QTimer::timeout, this, [this] { publisher->tick(); });
+        ticker.start(100);
+    }
+
+    QObject* receiver() override { return this; }
+    void requestData(Token token, const QByteArray& data, bool end) override { publisher->requestData(token, data, end); }
+    void requestLockReply(Token token, const QJsonObject& reply) override { publisher->requestLockReply(token, reply); }
+    void requestError(Token token, const QString& code) override
+    {
+        errorsSeen.append(code);
+        publisher->requestError(token, code);
+    }
+    void channelOpened(bool) override { publisher->tick(); }
+    void channelClosed() override
+    {
+        closed++;
+        publisher->channelClosed();
+    }
+
+private:
+    QElapsedTimer clock;
+    QTimer ticker;
+};
+
 class ClipboardTests : public QObject
 {
     Q_OBJECT
 
 private slots:
+
+
+
+    // The channel delivers each request's results to the requester that opened it, fails a
+    // closed channel's requests to their own requester, and a reconnect whose host clipboard
+    // is the same files binds the publication to them again
+    void channelRoutesRequestsAndRebindsAfterReconnect()
+    {
+        ScriptedHost host;
+        QVERIFY(host.server.isListening());
+
+        auto state = std::make_shared<SharedState>();
+        ClipboardChannel::Target target;
+        target.address = "127.0.0.1";
+        target.httpsPort = host.server.serverPort();
+        target.serverCert = host.certificate;
+        target.sslConfig = QSslConfiguration::defaultConfiguration();
+        target.hello = defaultHello();
+
+        ClipboardChannel channel(state, target);
+        RecordingClient client(state);
+        PublisherSink sink(&channel, state);
+        channel.setClient(&client);
+        channel.addSink(&sink);
+        channel.start();
+
+        Frame frame;
+        auto open = [&] {
+            QTRY_VERIFY_WITH_TIMEOUT(host.has(MsgHello), 10000);
+            QVERIFY(host.take(MsgHello, &frame));
+            host.send(helloReply(true));
+        };
+        auto announceFiles = [&](qint64 generation) {
+            host.send(hostFrame(MsgAnnounce, 0, QJsonObject {
+                { "generation", generation },
+                { "formats", QJsonArray { QJsonObject { { "mime", Mime::Files } } } } }));
+        };
+        auto manifest = [](qint64 size) { return PublisherHarness::manifest(PublisherHarness::sampleFiles(size)); };
+        auto answerLock = [&](qint64 lease, qint64 size) {
+            QTRY_VERIFY(host.has(MsgLock));
+            QVERIFY(host.take(MsgLock, &frame));
+            host.send(hostFrame(MsgLockReply, frame.streamId, QJsonObject {
+                { "lease", static_cast<double>(lease) }, { "count", 3 }, { "total_bytes", static_cast<double>(3 * size) } }, k_FlagEnd));
+            QTRY_VERIFY(host.has(MsgGetFileList));
+            QVERIFY(host.take(MsgGetFileList, &frame));
+            QCOMPARE(json(frame)["lease"].toInteger(), lease);
+            host.send(encodeFrame(MsgData, k_FlagEnd, frame.streamId, manifest(size)));
+        };
+
+        open();
+        QTRY_COMPARE(client.opened, 1);
+        announceFiles(4);
+        QTRY_COMPARE(client.announced, 1);
+
+        // Publishing goes through the publisher's own requests
+        sink.publisher->publishGeneration(state->hostEpoch, state->channelEpoch, 4, 1LL << 40, "f");
+        answerLock(5, 100);
+        QTRY_COMPARE(sink.outcomes.size(), 1);
+        QVERIFY(sink.outcomes[0].published);
+        QString id = sink.outcomes[0].publicationId;
+
+        // A worker request on the same channel gets its own reply, and the publisher's file
+        // contents arrive at the publisher
+        channel.openRequest(&client, 77, MsgLock, QJsonObject { { "generation", 4 } }, 0, -1);
+        QTRY_VERIFY(host.has(MsgLock));
+        QVERIFY(host.take(MsgLock, &frame));
+        host.send(hostFrame(MsgLockReply, frame.streamId, QJsonObject { { "lease", 6 }, { "count", 3 }, { "total_bytes", 300 } }, k_FlagEnd));
+        QTRY_VERIFY(client.lockReplies.contains(77));
+        QCOMPARE(client.lockReplies[77]["lease"].toInteger(), 6);
+
+        sink.publisher->writeContents(1, id, 0);
+        QTRY_VERIFY(host.has(MsgGetFile));
+        QVERIFY(host.take(MsgGetFile, &frame));
+        QCOMPARE(json(frame)["lease"].toInteger(), 5);
+        QCOMPARE(json(frame)["index"].toInteger(), 0);
+        host.send(encodeFrame(MsgData, k_FlagEnd, frame.streamId, QByteArray(100, 'a')));
+        QTRY_VERIFY(sink.replies.contains(1));
+        QCOMPARE(sink.replies[1], QString());
+        QCOMPARE(sink.contents[1], QByteArray(100, 'a'));
+
+        // The connection drops with a request of each in flight
+        sink.publisher->writeContents(2, id, 2);
+        QTRY_VERIFY(host.has(MsgGetFile));
+        QVERIFY(host.take(MsgGetFile, &frame));
+        channel.openRequest(&client, 78, MsgLock, QJsonObject { { "generation", 4 } }, 0, -1);
+        QTRY_VERIFY(host.has(MsgLock));
+        QVERIFY(host.take(MsgLock, &frame));
+        host.drop();
+        QTRY_COMPARE(client.closed, 1);
+        QTRY_COMPARE(sink.closed, 1);
+        QCOMPARE(client.errors.value(78), QString(Error::IoError));
+        QVERIFY(!client.errors.contains(1));
+        QVERIFY(sink.errorsSeen.contains(Error::IoError));
+        QVERIFY(!sink.publisher->isBound(id));
+        QVERIFY(!sink.replies.contains(2));
+
+        // The host is back after a few announcements of its own; generations start again at 1
+        // and the current files are the same, so the held request is served on the new lease
+        qint64 firstChannel = state->channelEpoch - 1; // closed, then the reconnect opened
+        QTRY_VERIFY_WITH_TIMEOUT(host.connections == 2, 10000);
+        open();
+        QTRY_COMPARE(client.opened, 2);
+
+        // An ACK decided for the first channel never reaches this one; one for this channel does
+        channel.sendAck(4, Error::IoError, firstChannel);
+        channel.sendAck(1, Error::IoError, state->channelEpoch);
+        QTRY_VERIFY(host.has(MsgAnnounceAck));
+        QVERIFY(host.take(MsgAnnounceAck, &frame));
+        QCOMPARE(json(frame)["generation"].toInteger(), 1);
+        QVERIFY(!host.has(MsgAnnounceAck));
+        announceFiles(1);
+        answerLock(9, 100);
+        QTRY_VERIFY(sink.publisher->isBound(id));
+        QTRY_VERIFY(host.has(MsgGetFile));
+        QVERIFY(host.take(MsgGetFile, &frame));
+        QCOMPARE(json(frame)["lease"].toInteger(), 9);
+        host.send(encodeFrame(MsgData, k_FlagEnd, frame.streamId, QByteArray(200, 'b')));
+        QTRY_VERIFY(sink.replies.contains(2));
+        QCOMPARE(sink.replies[2], QString());
+        QCOMPARE(sink.publisher->publicationCount(), 1);
+
+        // Back again with different files: nothing can serve the publication any more
+        host.drop();
+        QTRY_COMPARE(sink.closed, 2);
+        sink.publisher->writeContents(3, id, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(host.connections == 3, 10000);
+        open();
+        announceFiles(1);
+        answerLock(11, 101);
+        QTRY_VERIFY(sink.replies.contains(3));
+        QCOMPARE(sink.replies[3], QString(ProviderPublisher::k_ReplyUnreachable));
+        QVERIFY(!sink.publisher->isBound(id));
+        QTRY_VERIFY(host.has(MsgUnlock));
+        QVERIFY(host.take(MsgUnlock, &frame));
+        QCOMPARE(json(frame)["lease"].toInteger(), 11);
+
+        channel.stop();
+    }
+
+
+    void filesOutcomeActionAnswersOnTheAttemptsChannel()
+    {
+        HostFilesMark waiting { 3, 7, -1 };
+
+        // The awaited generation: failure answered and done, success installed
+        FilesOutcomeAction failed = filesOutcomeAction(false, Error::TooLarge, 3, 7, 11, waiting, 11, 3, 7);
+        QCOMPARE(failed.ack, QString(Error::TooLarge));
+        QVERIFY(failed.doneWaiting && failed.clearUnpulled && !failed.install);
+        FilesOutcomeAction ok = filesOutcomeAction(true, QString(), 3, 7, 11, waiting, 11, 3, 7);
+        QVERIFY(ok.install && ok.doneWaiting && ok.ack.isEmpty() && !ok.notInstalled);
+
+        // A generation the worker has moved past still gets its answer
+        FilesOutcomeAction superseded = filesOutcomeAction(false, Error::IoError, 3, 6, 10, waiting, 11, 3, 7);
+        QCOMPARE(superseded.ack, QString(Error::IoError));
+        QVERIFY(!superseded.doneWaiting && !superseded.clearUnpulled);
+        FilesOutcomeAction late = filesOutcomeAction(true, QString(), 3, 6, 10, waiting, 11, 3, 7);
+        QCOMPARE(late.ack, QString(Error::StaleGeneration));
+        QVERIFY(late.notInstalled && !late.install && !late.doneWaiting);
+
+        // Nothing goes to a newer channel, where generation 7 is something else
+        FilesOutcomeAction oldChannel = filesOutcomeAction(false, Error::IoError, 2, 7, 11, waiting, 11, 3, 7);
+        QVERIFY(oldChannel.ack.isEmpty() && !oldChannel.clearUnpulled && !oldChannel.doneWaiting);
+        FilesOutcomeAction oldPublished = filesOutcomeAction(true, QString(), 2, 7, 11, HostFilesMark { 2, 7, -1 }, 11, 3, 7);
+        QVERIFY(oldPublished.ack.isEmpty() && oldPublished.notInstalled && !oldPublished.install);
+
+        // Not attempted (provider off): no answer, but done and not retried on focus gain
+        FilesOutcomeAction skipped = filesOutcomeAction(false, QString(), 3, 7, 11, waiting, 11, 3, 7);
+        QVERIFY(skipped.ack.isEmpty() && skipped.doneWaiting && skipped.clearUnpulled);
+    }
+
+    void bringFilesActionFollowsTheCurrentGeneration()
+    {
+        HostFilesMark none;
+        HostFilesMark publishing { 2, 5, -1 };
+        HostFilesMark installed { 2, 5, 40 };
+        HostFilesMark older { 2, 4, 40 };
+
+        QCOMPARE(bringFilesAction(publishing, none, 2, 5, 40), BringFilesAction::InProgress);
+        QCOMPARE(bringFilesAction(none, installed, 2, 5, 40), BringFilesAction::OnClipboard);
+        // Copied over on the Mac since
+        QCOMPARE(bringFilesAction(none, installed, 2, 5, 41), BringFilesAction::Download);
+        // A newer host copy that could not be published, with an older one still installed
+        QCOMPARE(bringFilesAction(none, older, 2, 5, 40), BringFilesAction::Download);
+        // The same generation number on a newer channel is other files
+        QCOMPARE(bringFilesAction(none, installed, 3, 5, 40), BringFilesAction::Download);
+        QCOMPARE(bringFilesAction(publishing, none, 3, 5, 40), BringFilesAction::Download);
+    }
+    // File Provider publisher
+
+    void publisherPublishesHostFiles()
+    {
+        PublisherHarness h;
+        h.publisher->publishGeneration(7, h.channelEpoch, 3, 1LL << 40, "2026-10-17 10.00.00");
+        QCOMPARE(h.last().type, quint16(MsgLock));
+        QCOMPARE(h.last().request.value("generation").toInteger(), 3);
+        h.answerLockAndList(41, PublisherHarness::sampleFiles());
+
+        QCOMPARE(h.published.size(), 1);
+        const ProviderPublisher::PublicationData& data = h.published[0];
+        QCOMPARE(data.paths, QStringList({ "a.txt", "dir", "dir/b.txt" }));
+        QCOMPARE(data.sizes, QList<qint64>({ 100, 0, 200 }));
+        QCOMPARE(data.dirs, QList<bool>({ false, true, false }));
+        QCOMPARE(data.folderName, QString("2026-10-17 10.00.00"));
+        QCOMPARE(data.id.size(), 32);
+
+        QCOMPARE(h.outcomes.size(), 1);
+        const ProviderPublisher::Outcome& outcome = h.outcomes[0];
+        QVERIFY(outcome.published);
+        QCOMPARE(outcome.generation, 3);
+        QCOMPARE(outcome.hostEpoch, 7);
+        QCOMPARE(outcome.publicationId, data.id);
+        QCOMPARE(outcome.paths, QStringList({ "/fp/e:" + data.id + ":0", "/fp/e:" + data.id + ":1" }));
+        QVERIFY(h.publisher->isBound(data.id));
+        QCOMPARE(h.publisher->leasedCount(), 1);
+        QVERIFY(h.unlocked.isEmpty());
+    }
+
+    void publisherRefusesBadHostFiles()
+    {
+        // A list that does not match the LOCK_REPLY
+        PublisherHarness h;
+        h.publisher->publishGeneration(1, h.channelEpoch, 1, 1LL << 40, "f");
+        h.publisher->requestLockReply(h.last().token, QJsonObject { { "lease", 5.0 }, { "count", 2.0 }, { "total_bytes", 300.0 } });
+        h.publisher->requestData(h.last().token, PublisherHarness::manifest(PublisherHarness::sampleFiles()), true);
+        QVERIFY(!h.outcomes.last().published);
+        QCOMPARE(h.outcomes.last().notice, QString("The host sent a file list this Mac cannot use"));
+        QCOMPARE(h.unlocked, QList<qint64>({ 5 }));
+        QVERIFY(h.published.isEmpty());
+
+        // Over the transfer limit
+        h.publisher->publishGeneration(1, h.channelEpoch, 2, 100, "f");
+        h.publisher->requestLockReply(h.last().token, QJsonObject { { "lease", 6.0 }, { "count", 3.0 }, { "total_bytes", 300.0 } });
+        QCOMPARE(h.outcomes.last().notice, QString("The host files are larger than the transfer size limit"));
+        QCOMPARE(h.unlocked, QList<qint64>({ 5, 6 }));
+
+        // Refused by the extension, or never appearing in Finder
+        h.publishError = "budget";
+        QVERIFY(h.publish(3, 7, PublisherHarness::sampleFiles()).isEmpty());
+        QVERIFY(h.outcomes.last().notice.contains("Ctrl+Alt+Shift+H"));
+        QCOMPARE(h.unlocked.last(), 7);
+        h.publishError.clear();
+        h.resolveOk = false;
+        QVERIFY(h.publish(4, 8, PublisherHarness::sampleFiles()).isEmpty());
+        QCOMPARE(h.retired.size(), 1);
+        QCOMPARE(h.publisher->publicationCount(), 0);
+        QCOMPARE(h.unlocked.last(), 8);
+
+        // A host generation that went stale says nothing
+        h.publisher->publishGeneration(1, h.channelEpoch, 5, 1LL << 40, "f");
+        h.publisher->requestError(h.last().token, Error::StaleGeneration);
+        QVERIFY(!h.outcomes.last().published);
+        QVERIFY(h.outcomes.last().notice.isEmpty());
+    }
+
+    void publisherServesContents()
+    {
+        PublisherHarness h;
+        QString id = h.publish(1, 9, PublisherHarness::sampleFiles());
+        int before = h.sent.size();
+
+        h.publisher->writeContents(1, id, 2);
+        QCOMPARE(h.sent.size(), before + 1);
+        PublisherHarness::Sent get = h.last();
+        QCOMPARE(get.type, quint16(MsgGetFile));
+        QCOMPARE(get.request.value("lease").toInteger(), 9);
+        QCOMPARE(get.request.value("index").toInteger(), 2);
+        QCOMPARE(get.request.value("length").toInteger(), 200);
+        QCOMPARE(get.exactLength, 200);
+
+        h.publisher->requestData(get.token, QByteArray(150, 'x'), false);
+        h.now += 300;
+        h.publisher->requestData(get.token, QByteArray(50, 'y'), true);
+        QCOMPARE(h.written[1].size(), 200);
+        QCOMPARE(h.consumedBytes, qint64(200 + PublisherHarness::manifest(PublisherHarness::sampleFiles()).size()));
+        QCOMPARE(h.progress[1], 200);
+        QCOMPARE(h.replies.value(1, "<none>"), QString());
+
+        // Late data for a finished request goes nowhere
+        h.publisher->requestData(get.token, QByteArray(10, 'z'), true);
+        QCOMPARE(h.written[1].size(), 200);
+
+        // A directory, an unknown publication, a short transfer, no space, a failed write
+        h.publisher->writeContents(2, id, 1);
+        QCOMPARE(h.replies.value(2), QString(ProviderPublisher::k_ReplyUnreachable));
+        h.publisher->writeContents(3, "nope", 0);
+        QCOMPARE(h.replies.value(3), QString(ProviderPublisher::k_ReplyUnreachable));
+        h.publisher->writeContents(4, id, 0);
+        h.publisher->requestData(h.last().token, QByteArray(10, 'x'), true);
+        QCOMPARE(h.replies.value(4), QString(ProviderPublisher::k_ReplyIoError));
+        h.freeBytes = 1000;
+        h.publisher->writeContents(5, id, 0);
+        QCOMPARE(h.replies.value(5), QString(ProviderPublisher::k_ReplyNoSpace));
+        h.freeBytes = 1LL << 40;
+        h.writeFails = true;
+        h.publisher->writeContents(6, id, 0);
+        Token token = h.last().token;
+        h.publisher->requestData(token, QByteArray(10, 'x'), false);
+        QCOMPARE(h.replies.value(6), QString(ProviderPublisher::k_ReplyIoError));
+        QCOMPARE(h.cancelled.last(), token);
+        h.writeFails = false;
+
+        // An empty file needs no transfer
+        QList<ManifestEntry> withEmpty = PublisherHarness::sampleFiles();
+        withEmpty[0].size = 0;
+        QString second = h.publish(2, 10, withEmpty);
+        int count = h.sent.size();
+        h.publisher->writeContents(7, second, 0);
+        QCOMPARE(h.replies.value(7, "<none>"), QString());
+        QCOMPARE(h.sent.size(), count);
+    }
+
+    void publisherLimitsAndCancelsTransfers()
+    {
+        PublisherHarness h;
+        QString id = h.publish(1, 9, PublisherHarness::sampleFiles());
+        int before = h.sent.size();
+        for (qint64 request = 1; request <= 6; request++) {
+            h.publisher->writeContents(request, id, request % 2 == 0 ? 0 : 2);
+        }
+        QCOMPARE(h.sent.size(), before + ProviderPublisher::k_MaxRunningFetches);
+
+        // Cancelling a queued request sends nothing; a running one is cancelled on the channel
+        h.publisher->cancelContents(6);
+        QCOMPARE(h.replies.value(6), QString(ProviderPublisher::k_ReplyCancelled));
+        QCOMPARE(h.sent.size(), before + 4);
+        Token running = h.sent[before].token;
+        h.publisher->cancelContents(1);
+        QCOMPARE(h.cancelled, QList<Token>({ running }));
+        QCOMPARE(h.replies.value(1), QString(ProviderPublisher::k_ReplyCancelled));
+        QCOMPARE(h.sent.size(), before + 5); // the fifth request took the free slot
+        h.publisher->requestData(running, QByteArray(200, 'x'), true);
+        QVERIFY(!h.written.contains(1));
+        h.publisher->cancelContents(1);
+        QCOMPARE(h.replies.size(), 2);
+    }
+
+    void publisherRebindsLostLeases()
+    {
+        PublisherHarness h;
+        QString id = h.publish(1, 9, PublisherHarness::sampleFiles());
+
+        // The host forgot the lease: the request waits while the same files are locked again
+        h.publisher->writeContents(1, id, 0);
+        h.publisher->requestError(h.last().token, Error::UnknownLease);
+        QVERIFY(!h.publisher->isBound(id));
+        QVERIFY(!h.replies.contains(1));
+        QCOMPARE(h.last().type, quint16(MsgLock));
+        QCOMPARE(h.last().request.value("generation").toInteger(), 1);
+        h.answerLockAndList(12, PublisherHarness::sampleFiles());
+        QVERIFY(h.publisher->isBound(id));
+        QCOMPARE(h.last().type, quint16(MsgGetFile));
+        QCOMPARE(h.last().request.value("lease").toInteger(), 12);
+        h.publisher->requestData(h.last().token, QByteArray(100, 'x'), true);
+        QCOMPARE(h.replies.value(1, "<none>"), QString());
+
+        // After a reconnect the host's generations start again; the same files bind again
+        h.publisher->channelClosed();
+        QVERIFY(!h.publisher->isBound(id));
+        h.channelEpoch = 2;
+        h.hostGeneration = 1;
+        h.publisher->tick();
+        QCOMPARE(h.last().type, quint16(MsgLock));
+        h.answerLockAndList(20, PublisherHarness::sampleFiles());
+        QVERIFY(h.publisher->isBound(id));
+        QCOMPARE(h.publisher->publicationCount(), 1);
+
+        // Different files cannot stand in: held requests fail and the lease goes back
+        h.hostGeneration = 2;
+        h.publisher->writeContents(2, id, 2);
+        h.publisher->requestError(h.last().token, Error::UnknownLease);
+        QCOMPARE(h.last().type, quint16(MsgLock));
+        QCOMPARE(h.last().request.value("generation").toInteger(), 2);
+        QList<ManifestEntry> other = PublisherHarness::sampleFiles(101);
+        h.answerLockAndList(21, other);
+        QVERIFY(!h.publisher->isBound(id));
+        QCOMPARE(h.replies.value(2), QString(ProviderPublisher::k_ReplyUnreachable));
+        QCOMPARE(h.unlocked.last(), 21);
+
+        // Tried once per host generation
+        int count = h.sent.size();
+        h.publisher->tick();
+        QCOMPARE(h.sent.size(), count);
+    }
+
+    void publisherRepublishesSameFilesAsSamePublication()
+    {
+        PublisherHarness h;
+        QString id = h.publish(5, 9, PublisherHarness::sampleFiles());
+        h.publisher->channelClosed();
+        h.channelEpoch = 2;
+        h.hostHasFiles = false; // the host's announcement has not arrived yet
+        h.publisher->tick();
+
+        // The host's first announcement on the new channel is the same files
+        QString again = h.publish(1, 30, PublisherHarness::sampleFiles());
+        QCOMPARE(again, id);
+        QCOMPARE(h.published.size(), 1);
+        QVERIFY(h.publisher->isBound(id));
+        QCOMPARE(h.publisher->publicationCount(), 1);
+    }
+
+    void publisherHeldRequestsExpire()
+    {
+        PublisherHarness h;
+        QString id = h.publish(1, 9, PublisherHarness::sampleFiles());
+        h.publisher->channelClosed();
+        h.hostHasFiles = false;
+        h.publisher->writeContents(1, id, 0);
+        h.now += ProviderPublisher::k_HeldRequestMs - 1;
+        h.publisher->tick();
+        QVERIFY(!h.replies.contains(1));
+        h.now += 1;
+        h.publisher->tick();
+        QCOMPARE(h.replies.value(1), QString(ProviderPublisher::k_ReplyUnreachable));
+    }
+
+    void publisherKeepsLeasesAlive()
+    {
+        PublisherHarness h;
+        QString id = h.publish(1, 9, PublisherHarness::sampleFiles());
+        int count = h.sent.size();
+        h.now += ProviderPublisher::k_KeepaliveMs - 1;
+        h.publisher->tick();
+        QCOMPARE(h.sent.size(), count);
+        h.now += 1;
+        h.publisher->tick();
+        QCOMPARE(h.sent.size(), count + 1);
+        QCOMPARE(h.last().type, quint16(MsgGetFile));
+        QCOMPARE(h.last().request.value("length").toInteger(), 0);
+        QCOMPARE(h.last().request.value("index").toInteger(), 0);
+        QCOMPARE(h.last().exactLength, 0);
+        h.publisher->requestData(h.last().token, QByteArray(), true);
+
+        // Right after a wake, whatever the timer says
+        h.now += 1000;
+        h.publisher->systemWoke();
+        QCOMPARE(h.sent.size(), count + 2);
+        h.publisher->requestError(h.last().token, Error::UnknownLease);
+        QVERIFY(!h.publisher->isBound(id));
+        QCOMPARE(h.last().type, quint16(MsgLock)); // trying to bind it again
+
+        // Once stored, the lease is released and nothing keeps it alive
+        h.answerLockAndList(14, PublisherHarness::sampleFiles());
+        h.publisher->stored(id);
+        QCOMPARE(h.unlocked.last(), 14);
+        QCOMPARE(h.publisher->leasedCount(), 0);
+        count = h.sent.size();
+        h.now += 2 * ProviderPublisher::k_KeepaliveMs;
+        h.publisher->tick();
+        QCOMPARE(h.sent.size(), count);
+    }
+
+    void publisherRetiresOnlyUnusedPublications()
+    {
+        PublisherHarness h;
+        QString a = h.publish(1, 1, PublisherHarness::sampleFiles());
+        h.publisher->installed(a, 10);
+        QString b = h.publish(2, 2, PublisherHarness::sampleFiles(1));
+        h.publisher->installed(b, 11);
+        QString c = h.publish(3, 3, PublisherHarness::sampleFiles(2));
+        h.publisher->installed(c, 12);
+        h.changeCount = 12;
+        QCOMPARE(h.publisher->leasedCount(), 3);
+
+        // Too soon after the newest went on the pasteboard
+        h.now += ProviderPublisher::k_RetireAfterMs - 1;
+        QVERIFY(h.publish(4, 4, PublisherHarness::sampleFiles(3)).isEmpty());
+        QVERIFY(h.outcomes.last().notice.contains("Ctrl+Alt+Shift+H"));
+        QVERIFY(h.retired.isEmpty());
+
+        // Re-copied (the pasteboard moved on without a publication of ours)
+        h.now += 1;
+        h.changeCount = 13;
+        QVERIFY(h.publish(5, 5, PublisherHarness::sampleFiles(3)).isEmpty());
+        QVERIFY(h.retired.isEmpty());
+
+        // Used: touched publications are never retired; the oldest untouched one goes
+        h.changeCount = 12;
+        h.publisher->touched(a);
+        QString d = h.publish(6, 6, PublisherHarness::sampleFiles(3));
+        QVERIFY(!d.isEmpty());
+        QCOMPARE(h.retired, QStringList({ b }));
+        QVERIFY(!h.publisher->hasPublication(b));
+        QVERIFY(h.unlocked.contains(2));
+
+        // The extension has the last word: a refusal marks it touched
+        h.publisher->installed(d, 14);
+        h.changeCount = 14;
+        h.now += ProviderPublisher::k_RetireAfterMs;
+        h.retireAccepts = false;
+        QVERIFY(h.publish(7, 7, PublisherHarness::sampleFiles(4)).isEmpty());
+        QCOMPARE(h.retired.last(), c);
+        QVERIFY(h.publisher->isTouched(c));
+        QVERIFY(h.publisher->hasPublication(c));
+    }
+
+    void publisherRetiresUninstalledPublications()
+    {
+        PublisherHarness h;
+        QString a = h.publish(1, 1, PublisherHarness::sampleFiles());
+        h.publisher->notInstalled(a);
+        QCOMPARE(h.retired, QStringList({ a }));
+        QVERIFY(!h.publisher->hasPublication(a));
+
+        QString b = h.publish(2, 2, PublisherHarness::sampleFiles());
+        h.retireAccepts = false;
+        h.publisher->notInstalled(b);
+        QVERIFY(h.publisher->hasPublication(b));
+        QVERIFY(h.publisher->isTouched(b));
+    }
+
+    void publisherRecoversAfterExtensionRestart()
+    {
+        PublisherHarness h;
+        QString a = h.publish(1, 1, PublisherHarness::sampleFiles());
+        QString b = h.publish(2, 2, PublisherHarness::sampleFiles(7));
+        h.published.clear();
+
+        ProviderPublisher::HeldPublication heldA;
+        heldA.id = a;
+        heldA.touched = true;
+        heldA.stored = true;
+        ProviderPublisher::HeldPublication stray;
+        stray.id = "stray";
+        h.publisher->attached({ heldA, stray });
+
+        QVERIFY(h.publisher->isTouched(a));
+        QCOMPARE(h.unlocked, QList<qint64>({ 1 }));
+        QCOMPARE(h.published.size(), 1);
+        QCOMPARE(h.published[0].id, b);
+        QCOMPARE(h.withdrawn, QStringList({ "stray" }));
+    }
+
+    void publisherQueuesGenerations()
+    {
+        PublisherHarness h;
+        h.publisher->publishGeneration(1, h.channelEpoch, 1, 1LL << 40, "f");
+        Token first = h.last().token;
+        h.publisher->publishGeneration(1, h.channelEpoch, 2, 1LL << 40, "f");
+        h.publisher->publishGeneration(1, h.channelEpoch, 3, 1LL << 40, "f");
+        QCOMPARE(h.outcomes.size(), 1); // generation 2 was replaced before it started
+        QCOMPARE(h.outcomes[0].generation, 2);
+        QVERIFY(!h.outcomes[0].published);
+
+        h.publisher->requestError(first, Error::StaleGeneration);
+        QCOMPARE(h.outcomes.last().generation, 1);
+        QCOMPARE(h.last().request.value("generation").toInteger(), 3);
+    }
+
+    void publisherAcksFailedAttempts()
+    {
+        PublisherHarness h;
+        h.publisher->publishGeneration(1, h.channelEpoch, 1, 100, "f");
+        h.publisher->requestLockReply(h.last().token, QJsonObject { { "lease", 5.0 }, { "count", 3.0 }, { "total_bytes", 300.0 } });
+        QCOMPARE(h.outcomes.last().ackStatus, QString(Error::TooLarge));
+
+        h.publisher->publishGeneration(1, h.channelEpoch, 2, 1LL << 40, "f");
+        h.publisher->requestLockReply(h.last().token, QJsonObject { { "lease", 6.0 }, { "count", 2.0 }, { "total_bytes", 300.0 } });
+        h.publisher->requestData(h.last().token, PublisherHarness::manifest(PublisherHarness::sampleFiles()), true);
+        QCOMPARE(h.outcomes.last().ackStatus, QString(Error::BadRequest));
+
+        h.publishError = "budget";
+        h.publish(3, 7, PublisherHarness::sampleFiles());
+        QCOMPARE(h.outcomes.last().ackStatus, QString(Error::IoError));
+        h.publishError.clear();
+
+        h.resolveOk = false;
+        h.publish(4, 8, PublisherHarness::sampleFiles());
+        QCOMPARE(h.outcomes.last().ackStatus, QString(Error::IoError));
+        h.resolveOk = true;
+
+        h.publisher->publishGeneration(1, h.channelEpoch, 5, 1LL << 40, "f");
+        h.publisher->requestError(h.last().token, Error::NotPermitted);
+        QCOMPARE(h.outcomes.last().ackStatus, QString(Error::NotPermitted));
+
+        // No ACK to a channel the generation was not announced on
+        h.publisher->publishGeneration(1, h.channelEpoch, 6, 1LL << 40, "f");
+        h.channelEpoch = 2;
+        h.publisher->requestError(h.last().token, Error::IoError);
+        QVERIFY(h.outcomes.last().ackStatus.isEmpty());
+
+        // Published: no failure status
+        h.channelEpoch = 1;
+        QVERIFY(!h.publish(7, 9, PublisherHarness::sampleFiles()).isEmpty());
+        QVERIFY(h.outcomes.last().ackStatus.isEmpty());
+    }
+
+    void publisherKeepsInstalledPublicationsWhenReinstallFails()
+    {
+        PublisherHarness h;
+        QString id = h.publish(1, 1, PublisherHarness::sampleFiles());
+        h.publisher->installed(id, 10);
+        h.publisher->channelClosed();
+        h.channelEpoch = 2;
+        h.hostHasFiles = false;
+
+        // The reconnect binds it again, and the worker could not install it this time
+        QCOMPARE(h.publish(1, 2, PublisherHarness::sampleFiles()), id);
+        h.publisher->notInstalled(id);
+        QVERIFY(h.retired.isEmpty());
+        QVERIFY(h.publisher->hasPublication(id));
+    }
+
+    void publisherRebindsAgainAfterASecondExpiry()
+    {
+        PublisherHarness h;
+        QString id = h.publish(1, 9, PublisherHarness::sampleFiles());
+        for (qint64 lease : { 12, 13 }) {
+            h.publisher->writeContents(lease, id, 0);
+            h.publisher->requestError(h.last().token, Error::UnknownLease);
+            QCOMPARE(h.last().type, quint16(MsgLock));
+            h.answerLockAndList(lease, PublisherHarness::sampleFiles());
+            QVERIFY(h.publisher->isBound(id));
+            QCOMPARE(h.last().request.value("lease").toInteger(), lease);
+            h.publisher->requestData(h.last().token, QByteArray(100, 'x'), true);
+            QCOMPARE(h.replies.value(lease, "<none>"), QString());
+        }
+    }
+
+    void publisherFetchesAgainWhenTheExtensionLostItsCopies()
+    {
+        PublisherHarness h;
+        QString id = h.publish(1, 9, PublisherHarness::sampleFiles());
+        h.publisher->stored(id);
+        QCOMPARE(h.unlocked, QList<qint64>({ 9 }));
+
+        // After an extension restart the copies are gone: the publication needs the host again
+        ProviderPublisher::HeldPublication held;
+        held.id = id;
+        h.publisher->attached({ held });
+        QCOMPARE(h.last().type, quint16(MsgLock));
+        h.answerLockAndList(15, PublisherHarness::sampleFiles());
+        QVERIFY(h.publisher->isBound(id));
+        QCOMPARE(h.publisher->leasedCount(), 1);
+    }
+
+    void publisherFetchesAgainAfterARebindThenLostCopies()
+    {
+        PublisherHarness h;
+        QString id = h.publish(1, 9, PublisherHarness::sampleFiles());
+        h.publisher->writeContents(1, id, 0);
+        h.publisher->requestError(h.last().token, Error::UnknownLease);
+        h.answerLockAndList(12, PublisherHarness::sampleFiles());
+        h.publisher->requestData(h.last().token, QByteArray(100, 'x'), true);
+        h.publisher->stored(id);
+
+        ProviderPublisher::HeldPublication held;
+        held.id = id;
+        int count = h.sent.size();
+        h.publisher->attached({ held });
+        QCOMPARE(h.sent.size(), count + 1);
+        QCOMPARE(h.last().type, quint16(MsgLock));
+        QCOMPARE(h.last().request.value("generation").toInteger(), 1);
+    }
+
+    void publisherStopReleasesEveryLeaseOnce()
+    {
+        PublisherHarness h;
+        QString a = h.publish(1, 9, PublisherHarness::sampleFiles());
+        h.publisher->writeContents(1, a, 0); // a fetch on lease 9
+        h.publisher->stop();
+        QCOMPARE(h.unlocked, QList<qint64>({ 9 }));
+    }
+
+    void publisherStopReleasesARebindInProgress()
+    {
+        PublisherHarness h;
+        QString id = h.publish(1, 9, PublisherHarness::sampleFiles());
+        h.publisher->writeContents(1, id, 0);
+        h.publisher->requestError(h.last().token, Error::UnknownLease);
+        h.publisher->requestLockReply(h.last().token, QJsonObject { { "lease", 21.0 }, { "count", 3.0 }, { "total_bytes", 300.0 } });
+        QCOMPARE(h.last().type, quint16(MsgGetFileList));
+        h.publisher->stop();
+        QVERIFY(h.unlocked.contains(21));
+    }
+
+    void publisherStopWithdrawsEverything()
+    {
+        PublisherHarness h;
+        QString a = h.publish(1, 1, PublisherHarness::sampleFiles());
+        h.publisher->writeContents(1, a, 0);
+        h.publisher->stop();
+        QCOMPARE(h.withdrawn, QStringList({ a }));
+        QCOMPARE(h.unlocked, QList<qint64>({ 1 }));
+        QCOMPARE(h.replies.value(1), QString(ProviderPublisher::k_ReplyUnreachable));
+        h.publisher->writeContents(2, a, 0);
+        QCOMPARE(h.replies.value(2), QString(ProviderPublisher::k_ReplyUnreachable));
+    }
+    // File Provider catalogue
+
+    void providerTreeItems()
+    {
+        FP::Tree tree("i1", lowerFold);
+        tree.addPublisher("pub1", "Ally", 100);
+        QCOMPARE(QString::fromStdString(tree.publish("pub1", "c1", "2026-10-17 10.00.00", sampleEntries(), 200)), QString());
+
+        QCOMPARE(allChildren(tree, FP::k_RootId), QStringList({ "p:pub1" }));
+        QCOMPARE(allChildren(tree, "p:pub1"), QStringList({ "c:c1" }));
+        QCOMPARE(allChildren(tree, "c:c1"), QStringList({ "e:c1:0", "e:c1:1" }));
+        QCOMPARE(allChildren(tree, "e:c1:1"), QStringList({ "e:c1:2", "e:c1:3" }));
+        QCOMPARE(allChildren(tree, "e:c1:3"), QStringList({ "e:c1:4" }));
+        QCOMPARE(allChildren(tree, "e:c1:0"), QStringList({ "<not a container>" }));
+
+        FP::ItemInfo publisher = *tree.item("p:pub1");
+        QCOMPARE(QString::fromStdString(publisher.filename), QString("Ally"));
+        QCOMPARE(QString::fromStdString(publisher.parentId), QString(FP::k_RootId));
+        QCOMPARE(publisher.childCount, 1);
+
+        FP::ItemInfo folder = *tree.item("c:c1");
+        QCOMPARE(QString::fromStdString(folder.filename), QString("2026-10-17 10.00.00"));
+        QCOMPARE(QString::fromStdString(folder.parentId), QString("p:pub1"));
+        QCOMPARE(folder.mtime, 200);
+
+        FP::ItemInfo file = *tree.item("e:c1:4");
+        QCOMPARE(QString::fromStdString(file.filename), QString("c.bin"));
+        QCOMPARE(QString::fromStdString(file.parentId), QString("e:c1:3"));
+        QVERIFY(!file.dir);
+        QCOMPARE(file.size, 9);
+        QCOMPARE(file.mtime, 1700000000);
+        QCOMPARE(QString::fromStdString(file.publicationId), QString("c1"));
+        QCOMPARE(file.entryIndex, 4);
+
+        FP::ItemInfo dir = *tree.item("e:c1:1");
+        QVERIFY(dir.dir);
+        QCOMPARE(dir.size, 0);
+        QCOMPARE(dir.childCount, 2);
+        QVERIFY(dir.version != file.version);
+
+        QVERIFY(!tree.item("e:c1:5"));
+        QVERIFY(!tree.item("e:c2:0"));
+        QVERIFY(!tree.item("x"));
+    }
+
+    void providerTreeValidation()
+    {
+        FP::Tree tree("i1", lowerFold);
+        tree.addPublisher("pub1", "Ally", 0);
+        QCOMPARE(tree.publish("nobody", "c0", "f", sampleEntries(), 0), std::string("unknown_publisher"));
+        QCOMPARE(tree.publish("pub1", "c0", "f", {}, 0), std::string("empty"));
+        QCOMPARE(tree.publish("pub1", "c0", "f", { fileEntry("../x") }, 0), std::string("invalid_path"));
+        QCOMPARE(tree.publish("pub1", "c0", "f", { fileEntry("/x") }, 0), std::string("invalid_path"));
+        QCOMPARE(tree.publish("pub1", "c0", "f", { fileEntry("a\tb") }, 0), std::string("invalid_path"));
+        QCOMPARE(tree.publish("pub1", "c0", "f", { fileEntry("a:b") }, 0), std::string("invalid_path"));
+        QCOMPARE(tree.publish("pub1", "c0", "f", { fileEntry("a//b") }, 0), std::string("invalid_path"));
+        QCOMPARE(tree.publish("pub1", "c0", "f", { fileEntry(std::string(256, 'a')) }, 0), std::string("invalid_path"));
+        QCOMPARE(tree.publish("pub1", "c0", "f", { fileEntry("\xff") }, 0), std::string("invalid_path"));
+        QCOMPARE(tree.publish("pub1", "c0", "f", { fileEntry("A.txt"), fileEntry("a.TXT") }, 0), std::string("duplicate_path"));
+        QCOMPARE(tree.publish("pub1", "c0", "f", { fileEntry("d/x") }, 0), std::string("parent_missing"));
+        QCOMPARE(tree.publish("pub1", "c0", "f", { fileEntry("d/x"), dirEntry("d") }, 0), std::string("parent_missing"));
+        QCOMPARE(tree.publish("pub1", "c0", "f", { fileEntry("d"), fileEntry("d/x") }, 0), std::string("parent_missing"));
+        QCOMPARE(tree.publish("pub1", "c:0", "f", sampleEntries(), 0), std::string("invalid_id"));
+
+        std::vector<FP::Entry> wide;
+        for (int i = 0; i < 1001; i++) {
+            wide.push_back(fileEntry("f" + std::to_string(i)));
+        }
+        QCOMPARE(tree.publish("pub1", "c0", "f", wide, 0), std::string("too_many_top_level_entries"));
+        wide.pop_back();
+        QCOMPARE(tree.publish("pub1", "c0", "f", wide, 0), std::string());
+
+        // The same id again: idempotent with the same entries, refused with others
+        QCOMPARE(tree.publish("pub1", "c0", "f", wide, 0), std::string());
+        QCOMPARE(tree.publish("pub1", "c0", "f", sampleEntries(), 0), std::string("exists"));
+        QCOMPARE(tree.publicationsOf("pub1").size(), size_t(1));
+    }
+
+    void providerTreeBudgets()
+    {
+        FP::Tree tree("i1", lowerFold);
+        tree.addPublisher("pub1", "A", 0);
+        tree.addPublisher("pub2", "B", 0);
+        for (size_t i = 0; i < FP::k_MaxPublicationsPerPublisher; i++) {
+            QCOMPARE(tree.publish("pub1", "c" + std::to_string(i), "f", { fileEntry("x") }, 0), std::string());
+        }
+        QCOMPARE(tree.publish("pub1", "over", "f", { fileEntry("x") }, 0), std::string("budget"));
+        tree.withdraw("c0");
+        QCOMPARE(tree.publish("pub1", "over", "f", { fileEntry("x") }, 0), std::string());
+
+        // Entries per publisher, then across publishers
+        auto big = [](size_t count) {
+            std::vector<FP::Entry> entries = { dirEntry("d") };
+            for (size_t i = 1; i < count; i++) {
+                entries.push_back(fileEntry("d/f" + std::to_string(i)));
+            }
+            return entries;
+        };
+        QCOMPARE(tree.publish("pub2", "b1", "f", big(100000), 0), std::string());
+        QCOMPARE(tree.publish("pub2", "b2", "f", big(50001), 0), std::string("budget"));
+        QCOMPARE(tree.publish("pub2", "b2", "f", big(50000 - 32), 0), std::string());
+        tree.addPublisher("pub3", "C", 0);
+        QCOMPARE(tree.totalEntries(), size_t(150000));
+        QCOMPARE(tree.publish("pub3", "x1", "f", big(100001), 0), std::string("too_many_entries"));
+        QCOMPARE(tree.publish("pub3", "x1", "f", big(100000), 0), std::string());
+        QCOMPARE(tree.totalEntries(), FP::k_MaxEntriesTotal);
+        QCOMPARE(tree.publish("pub3", "x2", "f", { fileEntry("x") }, 0), std::string("budget"));
+    }
+
+    void providerTreeUniqueNames()
+    {
+        FP::Tree tree("i1", lowerFold);
+        tree.addPublisher("pub1", "Ally", 0);
+        tree.addPublisher("pub2", "ally", 0);
+        tree.addPublisher("pub3", "Ally", 0);
+        tree.addPublisher("pub4", "a/b:c\nd", 0);
+        tree.addPublisher("pub5", "", 0);
+        QCOMPARE(QString::fromStdString(tree.item("p:pub1")->filename), QString("Ally"));
+        QCOMPARE(QString::fromStdString(tree.item("p:pub2")->filename), QString("ally (2)"));
+        QCOMPARE(QString::fromStdString(tree.item("p:pub3")->filename), QString("Ally (3)"));
+        QCOMPARE(QString::fromStdString(tree.item("p:pub4")->filename), QString("a_b_c_d"));
+        QCOMPARE(QString::fromStdString(tree.item("p:pub5")->filename), QString("Host"));
+
+        // Long names keep the counter within the segment limit without splitting a character
+        std::string longName;
+        for (int i = 0; i < 100; i++) {
+            longName += "\xc3\xa9"; // é
+        }
+        tree.addPublisher("pub6", longName, 0);
+        tree.addPublisher("pub7", longName, 0);
+        std::string second = tree.item("p:pub7")->filename;
+        QVERIFY(second.size() <= 255);
+        QVERIFY(QString::fromStdString(second).endsWith(" (2)"));
+        QVERIFY(QString::fromStdString(second).toStdString() == second);
+
+        tree.publish("pub1", "c1", "2026-10-17 10.00.00", sampleEntries(), 0);
+        tree.publish("pub1", "c2", "2026-10-17 10.00.00", sampleEntries(), 0);
+        QCOMPARE(QString::fromStdString(tree.item("c:c2")->filename), QString("2026-10-17 10.00.00 (2)"));
+    }
+
+    void providerTreePagingAndWorkingSet()
+    {
+        FP::Tree tree("i1", lowerFold);
+        tree.addPublisher("pub1", "Ally", 0);
+        std::vector<FP::Entry> entries = { dirEntry("big"), fileEntry("top.txt") };
+        for (int i = 0; i < 99998; i++) {
+            entries.push_back(fileEntry("big/f" + std::to_string(i)));
+        }
+        QCOMPARE(tree.publish("pub1", "c1", "f", entries, 0), std::string());
+
+        QStringList children = allChildren(tree, "e:c1:0");
+        QCOMPARE(children.size(), 99998);
+        QCOMPARE(QSet<QString>(children.begin(), children.end()).size(), 99998);
+
+        FP::Page first;
+        QVERIFY(tree.children("e:c1:0", "", &first));
+        QCOMPARE(first.items.size(), FP::k_PageSize);
+        QCOMPARE(QString::fromStdString(first.nextCursor), QString("500"));
+
+        // Only the folders and top-level items until the system lists the big folder
+        QCOMPARE(allWorkingSet(tree), QStringList({ "p:pub1", "c:c1", "e:c1:0", "e:c1:1" }));
+        tree.noteEnumerated("e:c1:0");
+        QStringList workingSet = allWorkingSet(tree);
+        QCOMPARE(workingSet.size(), 100002);
+        QCOMPARE(QSet<QString>(workingSet.begin(), workingSet.end()).size(), 100002);
+
+        // Enumerating a file or an unknown container changes nothing
+        tree.noteEnumerated("e:c1:1");
+        tree.noteEnumerated("e:zz:0");
+        QCOMPARE(allWorkingSet(tree).size(), 100002);
+    }
+
+    void providerTreeChangeLog()
+    {
+        FP::Tree tree("i1", lowerFold);
+        std::string start = tree.currentAnchor();
+        tree.addPublisher("pub1", "Ally", 0);
+        tree.publish("pub1", "c1", "f", sampleEntries(), 0);
+
+        FP::Changes changes = tree.changesSince(start);
+        QVERIFY(!changes.expired);
+        QStringList updated;
+        for (const FP::ItemInfo& info : changes.updated) {
+            updated.append(QString::fromStdString(info.id));
+        }
+        QCOMPARE(updated, QStringList({ "p:pub1", "c:c1", "e:c1:0", "e:c1:1" }));
+        QVERIFY(changes.deleted.empty());
+        QCOMPARE(changes.anchor, tree.currentAnchor());
+        QVERIFY(!changes.moreComing);
+
+        // Removal reports what the system can know, including enumerated children
+        std::string beforeRemoval = tree.currentAnchor();
+        tree.noteEnumerated("e:c1:1");
+        tree.withdraw("c1");
+        changes = tree.changesSince(beforeRemoval);
+        QStringList deleted;
+        for (const std::string& id : changes.deleted) {
+            deleted.append(QString::fromStdString(id));
+        }
+        QCOMPARE(deleted, QStringList({ "e:c1:0", "e:c1:1", "e:c1:2", "e:c1:3", "c:c1" }));
+
+        // Anchors from another instance, from the future or past the retained history expire
+        QVERIFY(tree.changesSince("i0:0").expired);
+        QVERIFY(tree.changesSince("i1:999").expired);
+        QVERIFY(tree.changesSince("garbage").expired);
+        std::string old = tree.currentAnchor();
+        std::vector<FP::Entry> wide;
+        for (int i = 0; i < 1000; i++) {
+            wide.push_back(fileEntry("f" + std::to_string(i)));
+        }
+        for (int round = 0; round < 6; round++) {
+            tree.publish("pub1", "w" + std::to_string(round), "f", wide, 0);
+            tree.withdraw("w" + std::to_string(round));
+        }
+        QVERIFY(tree.changesSince(old).expired);
+
+        // A recent anchor pages through the changes
+        std::string recent = tree.currentAnchor();
+        tree.publish("pub1", "w9", "f", wide, 0);
+        changes = tree.changesSince(recent);
+        QVERIFY(!changes.expired);
+        QVERIFY(changes.moreComing);
+        QCOMPARE(changes.updated.size(), FP::k_PageSize);
+        changes = tree.changesSince(changes.anchor);
+        changes = tree.changesSince(changes.anchor);
+        QVERIFY(!changes.moreComing);
+        QCOMPARE(changes.anchor, tree.currentAnchor());
+    }
+
+    void providerTreeRetireTouchStore()
+    {
+        FP::Tree tree("i1", lowerFold);
+        tree.addPublisher("pub1", "Ally", 0);
+        tree.publish("pub1", "c1", "f", sampleEntries(), 0);
+        tree.publish("pub1", "c2", "g", sampleEntries(), 0);
+        tree.publish("pub1", "c3", "h", { dirEntry("only") }, 0);
+
+        QVERIFY(!tree.retire("c1", true));
+        QVERIFY(tree.hasPublication("c1"));
+        QVERIFY(tree.touch("c1"));
+        QVERIFY(!tree.touch("c1"));
+        QVERIFY(!tree.retire("c1", false));
+        QVERIFY(tree.retire("c2", false));
+        QVERIFY(!tree.hasPublication("c2"));
+        QVERIFY(tree.retire("c2", false));
+        tree.withdraw("c1");
+        QVERIFY(!tree.hasPublication("c1"));
+
+        tree.publish("pub1", "c4", "f", sampleEntries(), 0);
+        QVERIFY(!tree.markStored("c4", 1)); // a directory
+        QVERIFY(!tree.markStored("c4", 0));
+        QVERIFY(!tree.markStored("c4", 0));
+        QVERIFY(!tree.markStored("c4", 2));
+        QVERIFY(!tree.isFullyStored("c4"));
+        QVERIFY(tree.markStored("c4", 4));
+        QVERIFY(tree.isFullyStored("c4"));
+        tree.clearStored("c4", 2);
+        QVERIFY(!tree.isStored("c4", 2));
+        QVERIFY(!tree.isFullyStored("c4"));
+        QVERIFY(tree.isFullyStored("c3"));
+
+        // Restoring a deleted item reports it changed under a new version
+        std::string anchor = tree.currentAnchor();
+        std::string before = tree.item("e:c4:2")->version;
+        QVERIFY(tree.restore("e:c4:2"));
+        QVERIFY(tree.item("e:c4:2")->version != before);
+        FP::Changes changes = tree.changesSince(anchor);
+        QCOMPARE(changes.updated.size(), size_t(1));
+        QCOMPARE(QString::fromStdString(changes.updated[0].id), QString("e:c4:2"));
+        QVERIFY(!tree.restore("e:c4:99"));
+        FP::Tree reloaded("i2", lowerFold);
+        QVERIFY(reloaded.parse(tree.serialize()));
+        QCOMPARE(reloaded.item("e:c4:2")->version, tree.item("e:c4:2")->version);
+
+        tree.removePublisher("pub1");
+        QVERIFY(!tree.hasPublisher("pub1"));
+        QVERIFY(!tree.hasPublication("c4"));
+        QCOMPARE(allChildren(tree, FP::k_RootId), QStringList());
+    }
+
+    void providerTreeRestoresAfterTheDeletion()
+    {
+        FP::Tree tree("i1", lowerFold);
+        tree.addPublisher("pub1", "Ally", 0);
+        tree.publish("pub1", "c1", "f", sampleEntries(), 0);
+        std::string anchor = tree.currentAnchor();
+        std::string before = tree.item("e:c1:1")->version;
+        const int64_t t = 1000000;
+
+        // Marked while its deletion is being answered: nothing is reported, whatever the time
+        QVERIFY(tree.markRestorePending("e:c1:1"));
+        QVERIFY(!tree.markRestorePending("e:c1:9"));
+        QVERIFY(!tree.restoreDue(t + 100000, 5000));
+        QVERIFY(tree.changesSince(anchor).updated.empty());
+        QCOMPARE(tree.nextRestoreDue(), 0);
+
+        // Another deletion armed meanwhile does not bring the unarmed one along
+        QVERIFY(tree.markRestorePending("e:c1:3"));
+        tree.armRestore("e:c1:3", t + 1000);
+        QVERIFY(!tree.restoreDue(t + 999, 5000));
+        QVERIFY(tree.restoreDue(t + 1000, 5000));
+        FP::Changes changes = tree.changesSince(anchor);
+        QCOMPARE(changes.updated.size(), size_t(1));
+        QCOMPARE(QString::fromStdString(changes.updated[0].id), QString("e:c1:3"));
+        QCOMPARE(tree.nextRestoreDue(), t + 6000);
+
+        // Stopped after the first report: the follow-up comes after a restart
+        FP::Tree restarted("i2", lowerFold);
+        QVERIFY(restarted.parse(tree.serialize()));
+        std::string afterFirst = restarted.currentAnchor();
+        QVERIFY(!restarted.restoreDue(t + 5999, 5000));
+        QVERIFY(restarted.restoreDue(t + 6000, 5000));
+        changes = restarted.changesSince(afterFirst);
+        QCOMPARE(changes.updated.size(), size_t(1));
+        QCOMPARE(QString::fromStdString(changes.updated[0].id), QString("e:c1:3"));
+
+        // Stopped while a deletion was being answered: armed on start, then reported twice
+        restarted.armUnarmedRestores(t + 7000);
+        QVERIFY(restarted.restoreDue(t + 7000, 5000));
+        QVERIFY(restarted.item("e:c1:1")->version != before);
+        QVERIFY(restarted.restoreDue(t + 12000, 5000));
+        QVERIFY(!restarted.restoreDue(t + 100000, 5000));
+        QCOMPARE(restarted.nextRestoreDue(), 0);
+
+        // A pending restore of an item withdrawn meanwhile is dropped
+        tree.withdraw("c1");
+        tree.restoreDue(t + 100000, 5000);
+        QCOMPARE(tree.nextRestoreDue(), 0);
+    }
+
+    void providerTreeKeepsTheLastChangeOfAnItem()
+    {
+        FP::Tree tree("i1", lowerFold);
+        tree.addPublisher("pub1", "Ally", 0);
+        std::string anchor = tree.currentAnchor();
+
+        // A publisher that ended empty and came back under the same id, then published
+        tree.removePublisher("pub1");
+        FP::Tree reloaded("i1", lowerFold);
+        QVERIFY(reloaded.parse(tree.serialize()));
+        reloaded.addPublisher("pub1", "Ally", 1);
+        reloaded.publish("pub1", "c1", "f", sampleEntries(), 1);
+
+        FP::Changes changes = reloaded.changesSince(anchor);
+        QVERIFY(!changes.expired);
+        QVERIFY(changes.deleted.empty());
+        QStringList updated;
+        for (const FP::ItemInfo& info : changes.updated) {
+            updated.append(QString::fromStdString(info.id));
+        }
+        QCOMPARE(updated, QStringList({ "p:pub1", "c:c1", "e:c1:0", "e:c1:1" }));
+
+        // And the other way round: created, then removed, within one batch
+        std::string later = reloaded.currentAnchor();
+        reloaded.publish("pub1", "c2", "g", sampleEntries(), 2);
+        reloaded.withdraw("c2");
+        changes = reloaded.changesSince(later);
+        QVERIFY(changes.updated.empty());
+        QCOMPARE(changes.deleted.size(), size_t(3));
+    }
+
+    void providerTreeNeverReusesPublicationNumbers()
+    {
+        FP::Tree tree("i1", lowerFold);
+        tree.addPublisher("pub1", "Ally", 0);
+        tree.publish("pub1", "c1", "f", sampleEntries(), 0);
+        tree.publish("pub1", "c2", "g", sampleEntries(), 0);
+        tree.noteEnumerated("e:c2:1");
+        FP::Page first;
+        tree.workingSet("", &first);
+        tree.withdraw("c2");
+
+        // A restart, then a new publication: a cursor into the removed one (number 2) still
+        // lists the new one from its start, folder included
+        FP::Tree reloaded("i2", lowerFold);
+        QVERIFY(reloaded.parse(tree.serialize()));
+        reloaded.publish("pub1", "c3", "h", sampleEntries(), 0);
+        FP::Page page;
+        reloaded.workingSet("2:3", &page);
+        QStringList ids;
+        for (const FP::ItemInfo& info : page.items) {
+            ids.append(QString::fromStdString(info.id));
+        }
+        QCOMPARE(ids, QStringList({ "c:c3", "e:c3:0", "e:c3:1" }));
+    }
+
+    void providerTreeRestartsTheRestoreOfAnItemDeletedAgain()
+    {
+        FP::Tree tree("i1", lowerFold);
+        tree.addPublisher("pub1", "Ally", 0);
+        tree.publish("pub1", "c1", "f", sampleEntries(), 0);
+        const int64_t t = 1000000;
+
+        // Deleted, reported once, and deleted again before the follow-up: the new deletion
+        // starts over (nothing until it is armed, then two reports)
+        tree.markRestorePending("e:c1:0");
+        tree.armRestore("e:c1:0", t + 1000);
+        QVERIFY(tree.restoreDue(t + 1000, 5000));
+        QVERIFY(tree.markRestorePending("e:c1:0"));
+        QCOMPARE(tree.nextRestoreDue(), 0);
+        QVERIFY(!tree.restoreDue(t + 6000, 5000));
+        tree.armRestore("e:c1:0", t + 7000);
+        QVERIFY(tree.restoreDue(t + 7000, 5000));
+        QVERIFY(tree.restoreDue(t + 12000, 5000));
+        QCOMPARE(tree.nextRestoreDue(), 0);
+    }
+
+    void providerTreePersistence()
+    {
+        FP::Tree tree("i1", lowerFold);
+        tree.addPublisher("pub1", "Ally", 10);
+        tree.addPublisher("pub2", "Desk", 11);
+        tree.publish("pub1", "c1", "first", sampleEntries(), 20);
+        tree.publish("pub2", "d1", "other", { fileEntry("x.txt", 3) }, 21);
+        tree.publish("pub1", "c2", "second", sampleEntries(), 22);
+        tree.touch("c2");
+        tree.markStored("c2", 0);
+        tree.noteEnumerated("e:c2:1");
+        std::string anchor = tree.currentAnchor();
+
+        FP::Tree loaded("i2", lowerFold);
+        QVERIFY(loaded.parse(tree.serialize()));
+        QCOMPARE(loaded.serialize(), tree.serialize());
+        QCOMPARE(loaded.publicationsOf("pub1"), std::vector<std::string>({ "c1", "c2" }));
+        QVERIFY(loaded.isTouched("c2"));
+        QVERIFY(!loaded.isTouched("c1"));
+        QVERIFY(loaded.isStored("c2", 0));
+        QVERIFY(!loaded.isStored("c2", 2));
+        QCOMPARE(allWorkingSet(loaded), allWorkingSet(tree));
+        QCOMPARE(QString::fromStdString(loaded.item("c:c2")->filename), QString("second"));
+        QCOMPARE(loaded.item("c:c2")->mtime, 22);
+
+        // Every anchor the system held before the restart stays valid
+        FP::Changes resumed = loaded.changesSince(anchor);
+        QVERIFY(!resumed.expired);
+        QVERIFY(resumed.updated.empty() && resumed.deleted.empty());
+        QCOMPARE(loaded.currentAnchor(), anchor);
+        FP::Changes fromStart = loaded.changesSince("i1:0");
+        QVERIFY(!fromStart.expired);
+        QCOMPARE(fromStart.updated.size(), tree.changesSince("i1:0").updated.size());
+        QVERIFY(loaded.changesSince("i0:0").expired);
+        loaded.withdraw("c1");
+        resumed = loaded.changesSince(anchor);
+        QVERIFY(!resumed.expired);
+        QCOMPARE(resumed.deleted.size(), size_t(3)); // its two top-level entries and its folder
+        QVERIFY(loaded.publish("pub1", "c1", "first", sampleEntries(), 20).empty());
+
+        // New publications continue the order (c1 was published again above)
+        loaded.publish("pub1", "c3", "third", sampleEntries(), 30);
+        QCOMPARE(loaded.publicationsOf("pub1"), std::vector<std::string>({ "c2", "c1", "c3" }));
+
+        FP::Tree broken("i3", lowerFold);
+        std::string data = tree.serialize();
+        QVERIFY(!broken.parse(data + "E\t0\t1\t1\t0\t../escape\n"));
+        QVERIFY(allChildren(broken, FP::k_RootId).isEmpty());
+        QVERIFY(!broken.parse("something else"));
+        QVERIFY(!broken.parse(data.substr(0, data.size() / 2) + "\nZ\n"));
+    }
     // Wire codec
 
     void frameRoundTrip()

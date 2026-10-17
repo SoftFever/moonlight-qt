@@ -9,6 +9,7 @@
 
 class QThread;
 class ClipboardWorker;
+class FileProviderBridge;
 class NvComputer;
 
 // Clipboard sync for one stream, owned by Session on the SDL thread for as long as the stream
@@ -70,8 +71,10 @@ private:
 
     QThread* m_ChannelThread;
     QThread* m_WorkerThread;
+    QThread* m_BridgeThread = nullptr;
     ClipboardChannel* m_Channel;
     ClipboardWorker* m_Worker;
+    FileProviderBridge* m_Bridge = nullptr;
 
     // Revisions whose paste was dropped while their files were still being copied
     QSet<qint64> m_FileDropRevisions;

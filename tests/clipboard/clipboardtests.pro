@@ -1,8 +1,9 @@
-# Unit tests for the clipboard sync client logic that has no OS or network dependency:
-# the wire codec, the channel engine, the paste barrier, the shortcut mapper and file
-# transfer helpers. Not part of the app build; run with:
+# Unit tests for the clipboard sync client logic: the wire codec, the channel engine and the
+# channel itself against a local scripted host, the paste barrier, the shortcut mapper, file
+# transfer helpers and the File Provider catalogue and publisher. Not part of the app build;
+# run with:
 #   qmake6 tests/clipboard && make && ./clipboardtests
-QT += testlib
+QT += testlib network
 QT -= gui
 CONFIG += console c++17 testcase
 CONFIG -= app_bundle
@@ -24,11 +25,20 @@ unix:!macx {
     PKGCONFIG += sdl2
 }
 
+# The channel test runs a real ClipboardChannel against a scripted host over TLS
+DEFINES += TEST_DATA_DIR=\\\"$$PWD/data\\\"
+
 SOURCES += \
     tst_clipboard.cpp \
+    stubs.cpp \
+    $$CLIPBOARD/channel.cpp \
     $$CLIPBOARD/channelengine.cpp \
     $$CLIPBOARD/filetransfer.cpp \
     $$CLIPBOARD/pastebarrier.cpp \
     $$CLIPBOARD/protocol.cpp \
+    $$CLIPBOARD/providerpublisher.cpp \
+    $$CLIPBOARD/providertree.cpp \
     $$CLIPBOARD/shortcutmapper.cpp \
     $$CLIPBOARD/syncstate.cpp
+
+HEADERS += $$CLIPBOARD/channel.h

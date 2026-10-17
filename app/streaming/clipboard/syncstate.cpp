@@ -88,4 +88,46 @@ bool recordHostClear(SharedState& state, qint64 generation)
     return true;
 }
 
+BringFilesAction bringFilesAction(const HostFilesMark& publishing, const HostFilesMark& installed,
+                                  qint64 channelEpoch, qint64 generation, qint64 changeCount)
+{
+    if (publishing.channelEpoch == channelEpoch && publishing.generation == generation) {
+        return BringFilesAction::InProgress;
+    }
+    if (installed.channelEpoch == channelEpoch && installed.generation == generation &&
+            installed.revision == changeCount) {
+        return BringFilesAction::OnClipboard;
+    }
+    return BringFilesAction::Download;
+}
+
+FilesOutcomeAction filesOutcomeAction(bool published, const QString& ackStatus, qint64 outcomeChannelEpoch,
+                                      qint64 outcomeGeneration, qint64 outcomeHostEpoch,
+                                      const HostFilesMark& waitingFor, qint64 waitingHostEpoch,
+                                      qint64 channelEpoch, qint64 hostGeneration)
+{
+    FilesOutcomeAction action;
+    bool current = waitingFor.channelEpoch == outcomeChannelEpoch && waitingFor.generation == outcomeGeneration &&
+                   waitingHostEpoch == outcomeHostEpoch;
+    action.doneWaiting = current;
+    bool sameChannel = outcomeChannelEpoch >= 0 && outcomeChannelEpoch == channelEpoch;
+
+    if (!published) {
+        if (sameChannel) {
+            action.ack = ackStatus;
+            action.clearUnpulled = hostGeneration == outcomeGeneration;
+        }
+        return action;
+    }
+    if (current && sameChannel) {
+        action.install = true;
+        return action;
+    }
+    action.notInstalled = true;
+    if (sameChannel) {
+        action.ack = Error::StaleGeneration;
+    }
+    return action;
+}
+
 }

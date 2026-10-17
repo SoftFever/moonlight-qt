@@ -11,6 +11,10 @@ win32:!winrt {
     SUBDIRS += AntiHooking
     app.depends += AntiHooking
 }
+macx {
+    SUBDIRS += fileprovider
+    app.depends += fileprovider
+}
 
 # Support debug and release builds from command line for CI
 CONFIG += debug_and_release

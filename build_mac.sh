@@ -89,4 +89,20 @@ echo "Configuring $BUILD_TYPE build with $QMAKE_BIN"
 echo "Building"
 make -j"$(sysctl -n hw.logicalcpu)" "$MAKE_TARGET"
 
-echo "Built $BUILD_DIR/app/Moonlight.app"
+# The File Provider extension only loads from a signed app, so the bundle is signed ad hoc from
+# the inside out: the bundled libraries, then the app. The extension already carries its own
+# signature and sandbox entitlement from its build; --deep would re-sign it without them.
+APP="$BUILD_DIR/app/Moonlight.app"
+APPEX="$APP/Contents/PlugIns/MoonlightFileProvider.appex"
+echo "Signing $APP"
+find "$APP/Contents/Frameworks" -maxdepth 1 \( -name "*.dylib" -o -name "*.framework" \) -print0 |
+    xargs -0 codesign --force --sign -
+codesign --force --sign - "$APP"
+
+codesign --verify --strict --deep "$APP" ||
+    fail "the signed app does not verify"
+codesign -d --entitlements - "$APPEX" 2>/dev/null | grep -q com.apple.security.app-sandbox ||
+    fail "the File Provider extension lost its sandbox entitlement"
+pluginkit -a "$APPEX"
+
+echo "Built $APP"

@@ -1,7 +1,10 @@
 #pragma once
 
+#include "channelclient.h"
 #include "clipboardstate.h"
 #include "filetransfer.h"
+#include "providerpublisher.h"
+#include "syncstate.h"
 
 #include <QElapsedTimer>
 #include <QObject>
@@ -10,6 +13,7 @@
 
 class QTimer;
 class ClipboardChannel;
+class FileProviderBridge;
 
 // Everything on the client side of clipboard sync that may block — pasteboard reads and
 // writes, file walks and file I/O — runs here, on its own thread. It polls the pasteboard while
@@ -19,43 +23,51 @@ class ClipboardChannel;
 // Every operation it starts records the channel and host epochs; a result that comes back
 // after either moved on is discarded, so CLEAR, a newer ANNOUNCE, focus loss or a closed
 // channel cancel work without waiting for it.
-class ClipboardWorker : public QObject
+class ClipboardWorker : public QObject, public Clipboard::ChannelClient
 {
     Q_OBJECT
 
 public:
-    using Token = quint64;
+    using Token = Clipboard::Token;
 
     explicit ClipboardWorker(std::shared_ptr<Clipboard::SharedState> state);
     ~ClipboardWorker();
 
     void setChannel(ClipboardChannel* channel) { m_Channel = channel; }
 
+    // Host file copies are published to Finder through the bridge when there is one, and
+    // otherwise wait for Ctrl+Alt+Shift+H
+    void setBridge(FileProviderBridge* bridge) { m_Bridge = bridge; }
+
     // All of the following run on the worker's thread; other threads invoke them queued
 
     void stop();
 
-    void channelOpened(bool hostClipboard);
-    void channelClosed();
+    QObject* receiver() override { return this; }
+    void channelOpened(bool hostClipboard) override;
+    void channelClosed() override;
     void focusChanged(bool focused);
     void bringHostClipboard();
 
-    void hostAnnounced();
+    void hostAnnounced() override;
 
     // Host requests carry the channel epoch they arrived under; responses are tagged with it, so
     // one finishing after a reconnect never lands on the new channel's stream of the same id
-    void serveGet(qint64 epoch, quint32 streamId, qint64 revision, const QString& mime, qint64 maxItemSize);
-    void serveLock(qint64 epoch, quint32 streamId, qint64 revision, qint64 maxTransferSize);
-    void serveFileList(qint64 epoch, quint32 streamId, const QJsonObject& request);
-    void serveFile(qint64 epoch, quint32 streamId, const QJsonObject& request);
-    void cancelServe(quint32 streamId);
-    void wantData(quint32 streamId);
-    void unlock(qint64 lease);
+    void serveGet(qint64 epoch, quint32 streamId, qint64 revision, const QString& mime, qint64 maxItemSize) override;
+    void serveLock(qint64 epoch, quint32 streamId, qint64 revision, qint64 maxTransferSize) override;
+    void serveFileList(qint64 epoch, quint32 streamId, const QJsonObject& request) override;
+    void serveFile(qint64 epoch, quint32 streamId, const QJsonObject& request) override;
+    void cancelServe(quint32 streamId) override;
+    void wantData(quint32 streamId) override;
+    void unlock(qint64 lease) override;
 
-    void formatsFetched(Token token, const QHash<QString, QByteArray>& data, const QString& error);
-    void requestData(Token token, const QByteArray& data, bool end);
-    void requestLockReply(Token token, const QJsonObject& reply);
-    void requestError(Token token, const QString& code);
+    void formatsFetched(Token token, const QHash<QString, QByteArray>& data, const QString& error) override;
+    void requestData(Token token, const QByteArray& data, bool end) override;
+    void requestLockReply(Token token, const QJsonObject& reply) override;
+    void requestError(Token token, const QString& code) override;
+
+    // The bridge's answer to a files generation this worker asked it to publish
+    void filesPublished(const Clipboard::ProviderPublisher::Outcome& outcome);
 
 private:
     struct Lease
@@ -117,6 +129,10 @@ private:
 
     void pollPasteboard();
     void announceCurrent(qint64 changeCount);
+    // Takes the host's latest announcement onto the Mac: its files through the bridge, anything
+    // else by pulling it
+    void takeHostClipboard();
+    void publishFiles();
     void startPull(bool explicitRequest);
     void install(const Pull& pull, const QHash<QString, QByteArray>& data);
     void startDownload();
@@ -133,6 +149,7 @@ private:
 
     std::shared_ptr<Clipboard::SharedState> m_State;
     ClipboardChannel* m_Channel = nullptr;
+    FileProviderBridge* m_Bridge = nullptr;
     QElapsedTimer m_Clock;
 
     QTimer* m_PollTimer = nullptr;
@@ -151,4 +168,11 @@ private:
     Token m_DownloadToken = 0;
     void* m_ServeActivity = nullptr;
     qint64 m_LastServeNoticeMs = 0;
+
+    // The host files generation being published (with the host epoch and Mac revision it must
+    // still match to be installed) and the one last installed through the bridge
+    Clipboard::HostFilesMark m_FilesPublishing;
+    qint64 m_FilesHostEpoch = -1;
+    qint64 m_FilesStartRevision = -1;
+    Clipboard::HostFilesMark m_FilesInstalled;
 };

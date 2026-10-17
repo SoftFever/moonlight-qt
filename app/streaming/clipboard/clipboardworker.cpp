@@ -1,5 +1,6 @@
 #include "clipboardworker.h"
 #include "channel.h"
+#include "fileproviderbridge.h"
 #include "pasteboard.h"
 
 #include <QCoreApplication>
@@ -57,6 +58,7 @@ void ClipboardWorker::stop()
     m_Served.clear();
     m_Leases.clear();
     m_Pulls.clear();
+    m_FilesPublishing = HostFilesMark();
     Pasteboard::endTransferActivity(m_ServeActivity);
     m_ServeActivity = nullptr;
 
@@ -154,7 +156,7 @@ void ClipboardWorker::focusChanged(bool focused)
         announceCurrent(changeCount);
         break;
     case FocusAction::InstallHost:
-        startPull(false);
+        takeHostClipboard();
         break;
     case FocusAction::None:
         break;
@@ -195,16 +197,13 @@ void ClipboardWorker::hostAnnounced()
         return;
     }
 
-    bool focused, hasFiles = false;
+    bool focused;
     {
         QMutexLocker lock(&m_State->mutex);
         if (!m_State->open || !m_State->hostToClient) {
             return;
         }
         focused = m_State->focused;
-        for (const AnnouncedFormat& format : std::as_const(m_State->hostFormats)) {
-            hasFiles |= format.mime == Mime::Files && m_State->files;
-        }
     }
 
     // A stream in the background records the announcement and pulls it when it gains focus
@@ -212,10 +211,162 @@ void ClipboardWorker::hostAnnounced()
         return;
     }
 
-    if (hasFiles) {
-        showNotice("Host copied files - press Ctrl+Alt+Shift+H to bring them to this Mac");
+    takeHostClipboard();
+}
+
+void ClipboardWorker::takeHostClipboard()
+{
+    bool hasFiles = false;
+    {
+        QMutexLocker lock(&m_State->mutex);
+        for (const AnnouncedFormat& format : std::as_const(m_State->hostFormats)) {
+            hasFiles |= format.mime == Mime::Files && m_State->files;
+        }
     }
-    startPull(false);
+
+    if (!hasFiles) {
+        startPull(false);
+    }
+    else if (m_Bridge != nullptr) {
+        // A file copy carries nothing else worth installing, just as a Finder copy does not
+        publishFiles();
+    }
+    else {
+        showNotice("Host copied files - press Ctrl+Alt+Shift+H to bring them to this Mac");
+        startPull(false);
+    }
+}
+
+void ClipboardWorker::publishFiles()
+{
+    qint64 hostEpoch, channelEpoch, generation, maxTransferSize;
+    {
+        QMutexLocker lock(&m_State->mutex);
+        hostEpoch = m_State->hostEpoch;
+        channelEpoch = m_State->channelEpoch;
+        generation = m_State->hostGeneration;
+        maxTransferSize = std::min(m_State->maxTransferSize, k_MaxTransferHardCap);
+        if (m_FilesPublishing.channelEpoch == m_State->channelEpoch && m_FilesPublishing.generation == generation) {
+            return;
+        }
+        m_FilesPublishing.channelEpoch = m_State->channelEpoch;
+        m_FilesPublishing.generation = generation;
+    }
+    m_FilesHostEpoch = hostEpoch;
+    m_FilesStartRevision = Pasteboard::changeCount();
+
+    qInfo() << "Clipboard: publishing host files generation" << generation;
+    QMetaObject::invokeMethod(m_Bridge, [bridge = m_Bridge, hostEpoch, channelEpoch, generation, maxTransferSize] {
+        bridge->publishGeneration(hostEpoch, channelEpoch, generation, maxTransferSize);
+    }, Qt::QueuedConnection);
+}
+
+void ClipboardWorker::filesPublished(const ProviderPublisher::Outcome& outcome)
+{
+    if (m_Stopped) {
+        return;
+    }
+
+    auto notInstalled = [this, &outcome] {
+        if (outcome.published) {
+            QString id = outcome.publicationId;
+            QMetaObject::invokeMethod(m_Bridge, [bridge = m_Bridge, id] {
+                bridge->notInstalled(id);
+            }, Qt::QueuedConnection);
+        }
+    };
+    // Sent on the attempt's channel only, checked again on the channel's thread: a reconnect may
+    // come between a decision here and the ACK going out
+    auto ack = [this, generation = outcome.generation, epoch = outcome.channelEpoch](const QString& status) {
+        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, generation, status, epoch] {
+            channel->sendAck(generation, status, epoch);
+        }, Qt::QueuedConnection);
+    };
+
+    qint64 currentChannel, hostGeneration;
+    {
+        QMutexLocker lock(&m_State->mutex);
+        currentChannel = m_State->channelEpoch;
+        hostGeneration = m_State->hostGeneration;
+    }
+
+    // An attempt that failed is answered once, on its own channel; a generation the provider could
+    // not take at all is left to Ctrl+Alt+Shift+H, as before, and focus gain does not try it again
+    FilesOutcomeAction action = filesOutcomeAction(outcome.published, outcome.ackStatus, outcome.channelEpoch,
+                                                   outcome.generation, outcome.hostEpoch, m_FilesPublishing,
+                                                   m_FilesHostEpoch, currentChannel, hostGeneration);
+    if (!action.ack.isEmpty()) {
+        ack(action.ack);
+    }
+    if (action.notInstalled) {
+        notInstalled();
+    }
+    if (action.clearUnpulled) {
+        // Checked again under the lock, for the same reason
+        QMutexLocker lock(&m_State->mutex);
+        if (m_State->channelEpoch == outcome.channelEpoch && m_State->hostGeneration == outcome.generation) {
+            m_State->hostUnpulled = false;
+        }
+    }
+    if (!action.doneWaiting) {
+        return;
+    }
+    qint64 channelEpoch = m_FilesPublishing.channelEpoch;
+    m_FilesPublishing = HostFilesMark();
+    if (!outcome.published) {
+        if (!outcome.notice.isEmpty()) {
+            showNotice(outcome.notice);
+        }
+        return;
+    }
+    if (!action.install) {
+        return;
+    }
+
+    // The same guards as any installation of host content
+    {
+        QMutexLocker lock(&m_State->mutex);
+        if (!m_State->open || !m_State->hostToClient || m_State->hostEpoch != outcome.hostEpoch) {
+            lock.unlock();
+            notInstalled();
+            ack(Error::StaleGeneration);
+            return;
+        }
+        if (!m_State->focused) {
+            // Published again on the next focus gain
+            lock.unlock();
+            notInstalled();
+            return;
+        }
+    }
+    if (Pasteboard::changeCount() != m_FilesStartRevision) {
+        // A copy made on the Mac meanwhile is newer and wins
+        notInstalled();
+        ack(Error::StaleGeneration);
+        return;
+    }
+
+    qint64 revision = Pasteboard::writeFiles(outcome.paths);
+    m_LastObservedRevision = revision;
+    {
+        QMutexLocker lock(&m_State->mutex);
+        m_State->syncedRevision = revision;
+        if (m_State->hostGeneration == outcome.generation) {
+            m_State->hostUnpulled = false;
+        }
+    }
+    m_FilesInstalled.channelEpoch = channelEpoch;
+    m_FilesInstalled.generation = outcome.generation;
+    m_FilesInstalled.revision = revision;
+
+    QString id = outcome.publicationId;
+    QMetaObject::invokeMethod(m_Bridge, [bridge = m_Bridge, id, revision] {
+        bridge->installed(id, revision);
+    }, Qt::QueuedConnection);
+
+    qInfo() << "Clipboard: host files generation" << outcome.generation << "are on the pasteboard as revision" << revision;
+    showNotice("Host files are on this Mac's clipboard - paste them in Finder");
+    ack(k_AckInstalled);
 }
 
 void ClipboardWorker::startPull(bool explicitRequest)
@@ -376,7 +527,23 @@ void ClipboardWorker::bringHostClipboard()
         showNotice("Copying from the host is turned off");
     }
     else if (hasFiles) {
-        startDownload();
+        qint64 channelEpoch, generation;
+        {
+            QMutexLocker lock(&m_State->mutex);
+            channelEpoch = m_State->channelEpoch;
+            generation = m_State->hostGeneration;
+        }
+        switch (bringFilesAction(m_FilesPublishing, m_FilesInstalled, channelEpoch, generation, Pasteboard::changeCount())) {
+        case BringFilesAction::InProgress:
+            showNotice("Getting the host files ready - paste them in Finder in a moment");
+            break;
+        case BringFilesAction::OnClipboard:
+            showNotice("The host files are already on this Mac's clipboard - paste them in Finder");
+            break;
+        case BringFilesAction::Download:
+            startDownload();
+            break;
+        }
     }
     else if (hasOther) {
         startPull(true);
@@ -408,8 +575,8 @@ void ClipboardWorker::startDownload()
     m_DownloadToken = nextToken();
     Token token = m_DownloadToken;
     QJsonObject request { { "generation", static_cast<double>(generation) } };
-    QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, token, request] {
-        channel->openRequest(token, MsgLock, request, 0, -1);
+    QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, worker = this, token, request] {
+        channel->openRequest(worker, token, MsgLock, request, 0, -1);
     }, Qt::QueuedConnection);
 }
 
@@ -449,8 +616,8 @@ void ClipboardWorker::requestLockReply(Token token, const QJsonObject& reply)
     m_DownloadToken = nextToken();
     Token listToken = m_DownloadToken;
     QJsonObject request { { "lease", static_cast<double>(m_Download->lease) } };
-    QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, listToken, request] {
-        channel->openRequest(listToken, MsgGetFileList, request, k_MaxManifestBytes, -1);
+    QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, worker = this, listToken, request] {
+        channel->openRequest(worker, listToken, MsgGetFileList, request, k_MaxManifestBytes, -1);
     }, Qt::QueuedConnection);
 }
 
@@ -465,8 +632,8 @@ void ClipboardWorker::requestData(Token token, const QByteArray& data, bool end)
     }
 
     if (!data.isEmpty()) {
-        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, token, size = data.size()] {
-            channel->consumed(token, size);
+        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, worker = this, token, size = data.size()] {
+            channel->consumed(worker, token, size);
         }, Qt::QueuedConnection);
     }
 
@@ -577,8 +744,8 @@ void ClipboardWorker::downloadNextEntry()
             { "length", static_cast<double>(entry.size) },
         };
         qint64 length = entry.size;
-        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, token, request, length] {
-            channel->openRequest(token, MsgGetFile, request, 0, length);
+        QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, worker = this, token, request, length] {
+            channel->openRequest(worker, token, MsgGetFile, request, 0, length);
         }, Qt::QueuedConnection);
         return;
     }
@@ -634,8 +801,8 @@ void ClipboardWorker::failDownload(const QString& message)
     }
 
     Token token = m_DownloadToken;
-    QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, token] {
-        channel->cancelRequest(token);
+    QMetaObject::invokeMethod(m_Channel, [channel = m_Channel, worker = this, token] {
+        channel->cancelRequest(worker, token);
     }, Qt::QueuedConnection);
 
     if (m_Download->root) {
