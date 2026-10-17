@@ -15,6 +15,10 @@ namespace Clipboard
     // segments of at most 255 bytes, at most 64 levels and 4096 bytes in total.
     bool isValidReceivedPath(const QString& path);
 
+    // name with a " (n)" counter (before a file's extension), shortened as needed so the
+    // result stays within the 255-byte segment limit
+    QString nameWithCounter(const QString& name, int n, bool dir);
+
     // Renames received entries that would collide after case folding and NFC normalisation
     // (the Mac's default volumes are case-insensitive) with a " (n)" suffix, and carries a
     // renamed directory's new name over to everything inside it. Directories must come before

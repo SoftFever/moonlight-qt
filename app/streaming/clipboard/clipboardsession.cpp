@@ -10,7 +10,7 @@
 #include <QDir>
 #include <QThread>
 
-#include <atomic>
+#include <mutex>
 #include <QtDebug>
 
 #include <errno.h>
@@ -22,13 +22,18 @@ static const int k_ThreadJoinTimeoutMs = 3000;
 
 static const qint64 k_ClientMaxItemSize = 64LL * 1024 * 1024;
 
-static std::atomic<bool> s_SdlLoopRunning { false };
+// Whether the SDL loop takes clipboard notifications. Posting checks it and pushes under the
+// lock, so once setSdlLoopRunning(false) has taken the lock no poster (a worker thread, an SDL
+// timer callback) can push after the drain that follows.
+static std::mutex s_PostLock;
+static bool s_SdlLoopRunning;
 
 // The latest notice shown; only the SDL thread touches it
 static quint32 s_NoticeSerial;
 
 void Clipboard::postToSdl(SdlNotification* notification)
 {
+    std::lock_guard<std::mutex> lock(s_PostLock);
     if (!s_SdlLoopRunning) {
         delete notification;
         return;
@@ -66,7 +71,10 @@ static void drainSdlNotifications()
 
 void Clipboard::setSdlLoopRunning(bool running)
 {
-    s_SdlLoopRunning = running;
+    {
+        std::lock_guard<std::mutex> lock(s_PostLock);
+        s_SdlLoopRunning = running;
+    }
     if (running) {
         // Hide timers left from an earlier stream can no longer match
         s_NoticeSerial++;

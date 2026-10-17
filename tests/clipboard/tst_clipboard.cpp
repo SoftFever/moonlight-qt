@@ -1259,6 +1259,14 @@ private slots:
         QVERIFY(renamed.toUtf8().size() <= k_MaxPathSegment);
         QVERIFY(isValidReceivedPath(renamed));
 
+        // An extension too long to leave room for the counter: the name gives way as a whole
+        QString longExtension = "a." + QString(253, 'x');
+        QCOMPARE(mapper.map(longExtension, false), longExtension);
+        QString longRenamed = mapper.map("A." + QString(253, 'x'), false);
+        QVERIFY(longRenamed.endsWith(" (2)"));
+        QVERIFY(longRenamed.toUtf8().size() <= k_MaxPathSegment);
+        QVERIFY(isValidReceivedPath(longRenamed));
+
         // Multi-byte characters are never split
         QString wide = QString(84, QChar(0x00e9)) + QString::fromUtf8("\xf0\x9f\x98\x80") + "x";
         QVERIFY(wide.toUtf8().size() <= k_MaxPathSegment);
@@ -1358,6 +1366,27 @@ private slots:
         error.clear();
         QVERIFY(!replaced.open(entry, 0, 10, &error));
         QCOMPARE(error, QString(Error::IoError));
+    }
+
+    void senderCountersStayWithinTheSegmentLimit()
+    {
+        // Two copied items with the same 255-byte name from different folders
+        QTemporaryDir dir;
+        QString name = QString(251, 'n') + ".txt";
+        for (const char* folder : { "one", "two" }) {
+            QDir(dir.path()).mkpath(folder);
+            QFile file(dir.filePath(QString(folder) + "/" + name));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+        }
+
+        LocalManifest manifest;
+        QString error;
+        QVERIFY(buildManifest({ dir.filePath("one/" + name), dir.filePath("two/" + name) }, 100, &manifest, &error));
+        QCOMPARE(manifest.entries.size(), 2);
+        QCOMPARE(manifest.entries[0].path, name);
+        QVERIFY(manifest.entries[1].path != name);
+        QVERIFY(manifest.entries[1].path.endsWith(" (2).txt"));
+        QVERIFY(isValidReceivedPath(manifest.entries[1].path));
     }
 
     void readerRefusesASubstitutedDirectory()

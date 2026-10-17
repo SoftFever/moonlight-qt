@@ -59,6 +59,31 @@ bool isValidReceivedPath(const QString& path)
     return true;
 }
 
+QString nameWithCounter(const QString& name, int n, bool dir)
+{
+    // "name (n).ext" for files, "name (n)" for directories, never past the segment limit: the
+    // stem gives way first, then (for an extension that leaves no room) the name as a whole,
+    // never splitting a surrogate pair
+    QString stem = name, extension;
+    int dot = name.lastIndexOf('.');
+    if (!dir && dot > 0) {
+        stem = name.left(dot);
+        extension = name.mid(dot);
+    }
+
+    QString counter = QString(" (%1)").arg(n);
+    if ((counter + extension).toUtf8().size() >= k_MaxPathSegment) {
+        stem = name;
+        extension.clear();
+    }
+
+    QString suffix = counter + extension;
+    while (!stem.isEmpty() && (stem + suffix).toUtf8().size() > k_MaxPathSegment) {
+        stem.chop(stem.size() >= 2 && stem.at(stem.size() - 1).isLowSurrogate() ? 2 : 1);
+    }
+    return stem + suffix;
+}
+
 QString ReceivedPathMapper::key(const QString& path)
 {
     return path.normalized(QString::NormalizationForm_C).toCaseFolded();
@@ -80,27 +105,8 @@ QString ReceivedPathMapper::map(const QString& path, bool dir)
     }
 
     QString candidate = mappedParent + name;
-    if (m_Taken.contains(key(candidate))) {
-        // "name (n).ext" for files, "name (n)" for directories
-        QString stem = name, extension;
-        int dot = name.lastIndexOf('.');
-        if (!dir && dot > 0) {
-            stem = name.left(dot);
-            extension = name.mid(dot);
-        }
-        for (int n = 2; ; n++) {
-            // The suffix must not push the name past the segment limit: the stem gives way,
-            // never splitting a surrogate pair
-            QString suffix = QString(" (%1)%2").arg(n).arg(extension);
-            QString trimmed = stem;
-            while (!trimmed.isEmpty() && (trimmed + suffix).toUtf8().size() > k_MaxPathSegment) {
-                trimmed.chop(trimmed.size() >= 2 && trimmed.at(trimmed.size() - 1).isLowSurrogate() ? 2 : 1);
-            }
-            candidate = mappedParent + trimmed + suffix;
-            if (!m_Taken.contains(key(candidate))) {
-                break;
-            }
-        }
+    for (int n = 2; m_Taken.contains(key(candidate)); n++) {
+        candidate = mappedParent + nameWithCounter(name, n, dir);
     }
 
     m_Taken.insert(key(candidate), 1);
@@ -275,10 +281,10 @@ bool buildManifest(const QStringList& roots, qint64 maxTransferSize, LocalManife
             fd = -1;
         }
 
-        // Top-level names from different folders can coincide; later ones get a suffix
+        // Top-level names from different folders can coincide; later ones get a counter
         QString unique = name;
         for (int n = 2; topLevel.contains(unique.normalized(QString::NormalizationForm_C).toCaseFolded()); n++) {
-            unique = QString("%1 (%2)").arg(name).arg(n);
+            unique = nameWithCounter(name, n, S_ISDIR(st.st_mode));
         }
         topLevel.insert(unique.normalized(QString::NormalizationForm_C).toCaseFolded());
 
