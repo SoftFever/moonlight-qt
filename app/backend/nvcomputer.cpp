@@ -6,6 +6,9 @@
 #include <QHostInfo>
 #include <QNetworkInterface>
 #include <QNetworkProxy>
+#include <QEventLoop>
+#include <QTcpSocket>
+#include <QTimer>
 
 #define SER_NAME "hostname"
 #define SER_UUID "uuid"
@@ -460,6 +463,69 @@ NvComputer::ReachabilityType NvComputer::getActiveAddressReachability() const
         qWarning() << "Unable to check for reachability within 3 seconds";
         return ReachabilityType::RI_UNKNOWN;
     }
+}
+
+void NvComputer::switchToFastestAddress()
+{
+    const QVector<NvAddress> addresses = uniqueAddresses();
+    if (addresses.count() < 2) {
+        return;
+    }
+
+    // Connect to every address at once. The first connection to complete has the lowest
+    // round trip, so a wired or Thunderbolt link wins over Wi-Fi and the LAN over a VPN.
+    QEventLoop loop;
+    QVector<QTcpSocket*> sockets;
+    NvAddress fastest;
+    int failures = 0;
+    for (const NvAddress& address : addresses) {
+        QTcpSocket* s = new QTcpSocket();
+        s->setProxy(QNetworkProxy::NoProxy);
+        QObject::connect(s, &QTcpSocket::connected, &loop, [&loop, &fastest, address]() {
+            if (fastest.isNull()) {
+                fastest = address;
+            }
+            loop.quit();
+        });
+        QObject::connect(s, &QAbstractSocket::errorOccurred, &loop, [&loop, &failures, &addresses]() {
+            if (++failures == addresses.count()) {
+                loop.quit();
+            }
+        });
+        s->connectToHost(address.address(), address.port());
+        sockets.append(s);
+    }
+    QTimer::singleShot(1000, &loop, &QEventLoop::quit);
+    loop.exec();
+    qDeleteAll(sockets);
+
+    QSslCertificate cert;
+    bool useTrueUid;
+    {
+        QReadLocker readLocker(&lock);
+        if (fastest.isNull() || fastest == activeAddress) {
+            return;
+        }
+        cert = serverCert;
+        useTrueUid = !isNvidiaServerSoftware;
+    }
+
+    // Make sure the address still leads to this PC before switching to it
+    NvHTTP http(fastest, 0, cert, useTrueUid);
+    QString serverInfo;
+    try {
+        serverInfo = http.getServerInfo(NvHTTP::NvLogLevel::NVLL_ERROR, true);
+    } catch (...) {
+        return;
+    }
+
+    NvComputer newState(http, serverInfo);
+    if (newState.uuid != uuid) {
+        return;
+    }
+
+    qInfo() << name << "answers fastest at" << fastest.toString();
+    update(newState);
 }
 
 bool NvComputer::updateAppList(QVector<NvApp> newAppList) {

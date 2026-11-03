@@ -1590,6 +1590,9 @@ bool Session::startConnectionAsync()
     Q_ASSERT(m_Computer->currentGameId == 0 ||
              m_Computer->currentGameId == m_App.id);
 
+    // Stream over the fastest of the host's addresses, not just the one it was last reached at
+    m_Computer->switchToFastestAddress();
+
     bool enableGameOptimizations;
     if (m_Computer->isNvidiaServerSoftware) {
         // GFE will set all settings to 720p60 if it doesn't recognize

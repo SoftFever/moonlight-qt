@@ -63,6 +63,10 @@ public:
     ReachabilityType
     getActiveAddressReachability() const;
 
+    // Makes the address that answers fastest the active one when the PC has several
+    void
+    switchToFastestAddress();
+
     QVector<NvAddress>
     uniqueAddresses() const;
 
