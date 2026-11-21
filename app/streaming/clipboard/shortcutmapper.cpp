@@ -11,6 +11,8 @@
 ShortcutMapper::ShortcutMapper(Sink* sink)
     : m_Sink(sink),
       m_Enabled(false),
+      m_HostKey(HostKey::Control),
+      m_ChordKey(HostKey::Control),
       m_HeldCommand(HeldCommand::None),
       m_HeldCommandScancode(SDL_SCANCODE_UNKNOWN)
 {
@@ -19,6 +21,11 @@ ShortcutMapper::ShortcutMapper(Sink* sink)
 void ShortcutMapper::setEnabled(bool enabled)
 {
     m_Enabled = enabled;
+}
+
+void ShortcutMapper::setHostKey(HostKey key)
+{
+    m_HostKey = key;
 }
 
 bool ShortcutMapper::isMappedScancode(SDL_Scancode scancode)
@@ -62,6 +69,22 @@ short ShortcutMapper::virtualKeyFor(SDL_Scancode scancode)
     return static_cast<short>(((scancode - SDL_SCANCODE_A) + VK_A) | VK_FLAG);
 }
 
+short ShortcutMapper::chordKeyCode() const
+{
+    return static_cast<short>((m_ChordKey == HostKey::Command ? VK_LWIN : VK_LCONTROL) | VK_FLAG);
+}
+
+char ShortcutMapper::chordModifier() const
+{
+    return m_ChordKey == HostKey::Command ? MODIFIER_META : MODIFIER_CTRL;
+}
+
+char ShortcutMapper::chordKeyFlags() const
+{
+    // The Windows keys are extended keys; Left Ctrl is not
+    return m_ChordKey == HostKey::Command ? MODIFIER_EXTENDED : 0;
+}
+
 char ShortcutMapper::otherModifiers(Uint16 mod)
 {
     char modifiers = 0;
@@ -77,6 +100,12 @@ char ShortcutMapper::otherModifiers(Uint16 mod)
 bool ShortcutMapper::handleKeyEvent(const SDL_KeyboardEvent* event, bool systemKeyCapture)
 {
     if (!m_Enabled || event->repeat) {
+        return false;
+    }
+
+    if (m_HostKey == HostKey::Command && systemKeyCapture &&
+            m_HeldCommand == HeldCommand::None && m_MappedKeysDown.isEmpty()) {
+        // Cmd reaches a Mac host as its own Command key, so its shortcuts need no mapping
         return false;
     }
 
@@ -132,14 +161,17 @@ bool ShortcutMapper::handleKeyEvent(const SDL_KeyboardEvent* event, bool systemK
             }
             else if (m_HeldCommand == HeldCommand::Sent) {
                 // Cmd went out for an earlier key (Cmd+Tab, then Cmd+V): the host must not see it
-                // held during the Ctrl chord
+                // held during the chord
                 m_Sink->sendMappedKey(commandKeyCode(), false, MODIFIER_EXTENDED);
                 m_HeldCommand = HeldCommand::Consumed;
             }
 
-            char modifiers = MODIFIER_CTRL | otherModifiers(mod);
             if (m_MappedKeysDown.isEmpty()) {
-                m_Sink->sendMappedKey(static_cast<short>(VK_LCONTROL | VK_FLAG), true, modifiers);
+                m_ChordKey = m_HostKey;
+            }
+            char modifiers = chordModifier() | otherModifiers(mod);
+            if (m_MappedKeysDown.isEmpty()) {
+                m_Sink->sendMappedKey(chordKeyCode(), true, modifiers | chordKeyFlags());
             }
             m_MappedKeysDown.insert(scancode);
             m_Sink->sendMappedKey(virtualKeyFor(scancode), true, modifiers);
@@ -148,11 +180,11 @@ bool ShortcutMapper::handleKeyEvent(const SDL_KeyboardEvent* event, bool systemK
 
         if (!down && m_MappedKeysDown.contains(scancode)) {
             // Released keys of a chord go up as they went down, whatever happened to Cmd meanwhile
-            char modifiers = MODIFIER_CTRL | otherModifiers(mod);
+            char modifiers = chordModifier() | otherModifiers(mod);
             m_MappedKeysDown.remove(scancode);
             m_Sink->sendMappedKey(virtualKeyFor(scancode), false, modifiers);
             if (m_MappedKeysDown.isEmpty()) {
-                m_Sink->sendMappedKey(static_cast<short>(VK_LCONTROL | VK_FLAG), false, otherModifiers(mod));
+                m_Sink->sendMappedKey(chordKeyCode(), false, otherModifiers(mod) | chordKeyFlags());
             }
             return true;
         }

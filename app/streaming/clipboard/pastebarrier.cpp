@@ -3,19 +3,24 @@
 PasteBarrier::PasteBarrier(Host* host)
     : m_Host(host),
       m_MapperEnabled(false),
+      m_MacHost(false),
       m_Holding(false),
       m_TargetRevision(-1),
       m_DeadlineMs(0)
 {
 }
 
-bool PasteBarrier::isPasteKeyDown(const SDL_Event& event, bool mapperEnabled, bool* mapped)
+bool PasteBarrier::isPasteKeyDown(const SDL_Event& event, bool mapperEnabled, bool* mapped, bool macHost)
 {
     if (event.type != SDL_KEYDOWN || event.key.repeat || event.key.keysym.scancode != SDL_SCANCODE_V) {
         return false;
     }
 
     Uint16 mod = event.key.keysym.mod;
+    if (macHost) {
+        *mapped = mapperEnabled;
+        return (mod & KMOD_GUI) && !(mod & (KMOD_CTRL | KMOD_ALT));
+    }
     if (mapperEnabled && (mod & KMOD_GUI) && !(mod & (KMOD_CTRL | KMOD_ALT))) {
         *mapped = true;
         return true;
@@ -49,7 +54,7 @@ bool PasteBarrier::filter(const SDL_Event& event, qint64 nowMs)
     }
 
     bool mapped = false;
-    bool paste = isPasteKeyDown(event, m_MapperEnabled, &mapped);
+    bool paste = isPasteKeyDown(event, m_MapperEnabled, &mapped, m_MacHost);
 
     if (m_Holding) {
         if (!isHeldType(event)) {

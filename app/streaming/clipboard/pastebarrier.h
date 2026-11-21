@@ -59,6 +59,9 @@ public:
 
     void setMapperEnabled(bool enabled) { m_MapperEnabled = enabled; }
 
+    // A Mac host pastes on Cmd+V, never on Ctrl+V
+    void setMacHost(bool macHost) { m_MacHost = macHost; }
+
     // Returns true when the barrier took the event (held or dropped)
     bool filter(const SDL_Event& event, qint64 nowMs);
 
@@ -74,8 +77,9 @@ public:
     // Milliseconds until the deadline while holding, otherwise -1
     qint64 msUntilDeadline(qint64 nowMs) const;
 
-    // A paste shortcut key-down: V with Cmd (mapper on) or physical Ctrl, Shift either way
-    static bool isPasteKeyDown(const SDL_Event& event, bool mapperEnabled, bool* mapped);
+    // A paste shortcut key-down: V with Cmd (mapper on) or physical Ctrl, Shift either way; for a
+    // Mac host, V with Cmd alone
+    static bool isPasteKeyDown(const SDL_Event& event, bool mapperEnabled, bool* mapped, bool macHost = false);
 
 private:
     static bool isHeldType(const SDL_Event& event);
@@ -84,6 +88,7 @@ private:
 
     Host* m_Host;
     bool m_MapperEnabled;
+    bool m_MacHost;
     bool m_Holding;
     qint64 m_TargetRevision;
     qint64 m_DeadlineMs;

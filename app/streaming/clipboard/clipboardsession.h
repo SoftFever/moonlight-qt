@@ -34,6 +34,9 @@ public:
     {
         std::function<void(const SDL_Event&)> replayEvent;
         std::function<void()> consumeHeldCommand;
+
+        // Called on the SDL thread each time the channel opens, with whether the host is a Mac
+        std::function<void(bool)> hostKnown;
     };
 
     // Built on the SDL thread before the stream starts, because IdentityManager is not

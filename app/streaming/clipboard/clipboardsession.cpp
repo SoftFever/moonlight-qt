@@ -266,7 +266,18 @@ void ClipboardSession::handleNotification(void* payload)
         }
         break;
     case SdlNotification::ChannelOpened:
+    {
+        bool macHost;
+        {
+            QMutexLocker lock(&m_State->mutex);
+            macHost = m_State->hostOs == "macos";
+        }
+        m_Barrier.setMacHost(macHost);
+        if (m_Callbacks.hostKnown) {
+            m_Callbacks.hostKnown(macHost);
+        }
         break;
+    }
     case SdlNotification::ChannelClosed:
         m_Barrier.channelClosed();
         m_FileDropRevisions.clear();

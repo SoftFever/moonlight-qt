@@ -13,6 +13,10 @@
 // back until the next key: a mapped key turns it into the Ctrl chord and Cmd is never sent; any
 // other key first sends the held Cmd key-down; releasing Cmd alone sends a Cmd tap.
 //
+// A Mac host gets the shortcuts as Cmd shortcuts instead. With capture on, Cmd already reaches
+// it as its Command key, so the mapper stands aside; with capture off, a mapped chord goes out
+// with a Cmd key-down and key-up around the key in place of Ctrl.
+//
 // The mapper works inline on the SDL thread and only ever calls its sink; it never synthesizes
 // SDL events, so the paste barrier in front of it never sees its output.
 class ShortcutMapper
@@ -27,10 +31,20 @@ public:
         virtual void sendMappedKey(short keyCode, bool down, char modifiers) = 0;
     };
 
+    // The key the mapped shortcuts use on the host
+    enum class HostKey
+    {
+        Control,
+        Command,  // a Mac host
+    };
+
     explicit ShortcutMapper(Sink* sink);
 
     void setEnabled(bool enabled);
     bool isEnabled() const { return m_Enabled; }
+
+    // A chord already down finishes with the key it started with
+    void setHostKey(HostKey key);
 
     // Returns true when the mapper handled the event and the input handler must not send it.
     // When it returns false the event takes the normal path (possibly after the mapper sent a
@@ -60,9 +74,14 @@ private:
     static short virtualKeyFor(SDL_Scancode scancode);
     short commandKeyCode() const;
     static char otherModifiers(Uint16 mod);
+    short chordKeyCode() const;
+    char chordModifier() const;
+    char chordKeyFlags() const;
 
     Sink* m_Sink;
     bool m_Enabled;
+    HostKey m_HostKey;
+    HostKey m_ChordKey;
     HeldCommand m_HeldCommand;
     SDL_Scancode m_HeldCommandScancode;
     QSet<int> m_MappedKeysDown;

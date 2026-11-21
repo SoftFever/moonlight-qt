@@ -198,6 +198,11 @@ void SdlInputHandler::consumeHeldCommand()
     m_ShortcutMapper.consumeHeldCommand();
 }
 
+void SdlInputHandler::setMacHost(bool macHost)
+{
+    m_ShortcutMapper.setHostKey(macHost ? ShortcutMapper::HostKey::Command : ShortcutMapper::HostKey::Control);
+}
+
 void SdlInputHandler::sendMappedKey(short keyCode, bool down, char modifiers)
 {
     // Tracked like any other key, so raiseAllKeys() releases a chord cut short by focus loss

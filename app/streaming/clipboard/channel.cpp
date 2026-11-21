@@ -144,6 +144,7 @@ void ClipboardChannel::engineOpened(const HelloReply& reply)
 
     {
         QMutexLocker lock(&m_State->mutex);
+        m_State->hostOs = reply.os;
         m_State->hostToClient = reply.hostToClient;
         m_State->clientToHost = reply.clientToHost;
         m_State->files = reply.files;

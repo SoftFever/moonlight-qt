@@ -140,6 +140,9 @@ public:
     // A held Cmd key-down belongs to a paste chord the clipboard barrier intercepted
     void consumeHeldCommand();
 
+    // Mapped Cmd shortcuts reach a Mac host as Cmd shortcuts, other hosts as Ctrl shortcuts
+    void setMacHost(bool macHost);
+
     void notifyMouseLeave();
 
     void notifyFocusLost();

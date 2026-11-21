@@ -2400,6 +2400,12 @@ private slots:
         QVERIFY(!PasteBarrier::isPasteKeyDown(key(true, SDL_SCANCODE_V, KMOD_LGUI | KMOD_LCTRL), true, &mapped));
         QVERIFY(!PasteBarrier::isPasteKeyDown(key(true, SDL_SCANCODE_C, KMOD_LCTRL), true, &mapped));
         QVERIFY(!PasteBarrier::isPasteKeyDown(key(false, SDL_SCANCODE_V, KMOD_LCTRL), true, &mapped));
+
+        // A Mac host pastes on Cmd+V alone, with or without the mapper
+        QVERIFY(PasteBarrier::isPasteKeyDown(key(true, SDL_SCANCODE_V, KMOD_LGUI), true, &mapped, true) && mapped);
+        QVERIFY(PasteBarrier::isPasteKeyDown(key(true, SDL_SCANCODE_V, KMOD_LGUI | KMOD_LSHIFT), false, &mapped, true) && !mapped);
+        QVERIFY(!PasteBarrier::isPasteKeyDown(key(true, SDL_SCANCODE_V, KMOD_LCTRL), true, &mapped, true));
+        QVERIFY(!PasteBarrier::isPasteKeyDown(key(true, SDL_SCANCODE_V, KMOD_LGUI | KMOD_LALT), true, &mapped, true));
     }
 
     void pasteWithNothingPendingPasses()
@@ -2578,6 +2584,65 @@ private slots:
         SDL_Event down = key(true, SDL_SCANCODE_V, KMOD_LGUI);
         QVERIFY(!mapper.handleKeyEvent(&down.key, true));
         QVERIFY(sink.sent.isEmpty());
+    }
+
+    void macHostChordWithoutCapture()
+    {
+        FakeSink sink;
+        ShortcutMapper mapper(&sink);
+        mapper.setEnabled(true);
+        mapper.setHostKey(ShortcutMapper::HostKey::Command);
+
+        SDL_Event down = key(true, SDL_SCANCODE_V, KMOD_LGUI | KMOD_LSHIFT);
+        SDL_Event up = key(false, SDL_SCANCODE_V, KMOD_LGUI | KMOD_LSHIFT);
+        QVERIFY(mapper.handleKeyEvent(&down.key, false));
+        QVERIFY(mapper.handleKeyEvent(&up.key, false));
+        QCOMPARE(sink.sent.size(), 4);
+        QCOMPARE(sink.sent[0].keyCode, VK_LWIN);
+        QVERIFY(sink.sent[0].down);
+        QCOMPARE(sink.sent[0].modifiers, char(MODIFIER_META | MODIFIER_SHIFT | MODIFIER_EXTENDED));
+        QCOMPARE(sink.sent[1].keyCode, VK_V);
+        QCOMPARE(sink.sent[1].modifiers, char(MODIFIER_META | MODIFIER_SHIFT));
+        QVERIFY(!sink.sent[2].down);
+        QCOMPARE(sink.sent[3].keyCode, VK_LWIN);
+        QVERIFY(!sink.sent[3].down);
+        QCOMPARE(sink.sent[3].modifiers, char(MODIFIER_SHIFT | MODIFIER_EXTENDED));
+    }
+
+    void macHostWithCaptureNeedsNoMapping()
+    {
+        FakeSink sink;
+        ShortcutMapper mapper(&sink);
+        mapper.setEnabled(true);
+        mapper.setHostKey(ShortcutMapper::HostKey::Command);
+
+        SDL_Event cmd = key(true, SDL_SCANCODE_LGUI, KMOD_LGUI);
+        SDL_Event v = key(true, SDL_SCANCODE_V, KMOD_LGUI);
+        SDL_Event cmdUp = key(false, SDL_SCANCODE_LGUI, KMOD_NONE);
+        QVERIFY(!mapper.handleKeyEvent(&cmd.key, true));
+        QVERIFY(!mapper.handleKeyEvent(&v.key, true));
+        QVERIFY(!mapper.handleKeyEvent(&cmdUp.key, true));
+        QVERIFY(sink.sent.isEmpty());
+    }
+
+    void chordFinishesWithTheKeyItStartedWith()
+    {
+        // The host turns out to be a Mac while Cmd+C is down: C goes up with Ctrl as it went down
+        FakeSink sink;
+        ShortcutMapper mapper(&sink);
+        mapper.setEnabled(true);
+        SDL_Event down = key(true, SDL_SCANCODE_C, KMOD_LGUI);
+        SDL_Event up = key(false, SDL_SCANCODE_C, KMOD_LGUI);
+        QVERIFY(mapper.handleKeyEvent(&down.key, false));
+        mapper.setHostKey(ShortcutMapper::HostKey::Command);
+        QVERIFY(mapper.handleKeyEvent(&up.key, false));
+        QCOMPARE(sink.sent.size(), 4);
+        QCOMPARE(sink.sent[2].modifiers, char(MODIFIER_CTRL));
+        QCOMPARE(sink.sent[3].keyCode, VK_CTRL);
+
+        // The next chord uses Cmd
+        QVERIFY(mapper.handleKeyEvent(&down.key, false));
+        QCOMPARE(sink.sent[4].keyCode, VK_LWIN);
     }
 
     void captureHeldCommandTap()

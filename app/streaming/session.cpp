@@ -1770,6 +1770,9 @@ void Session::startClipboard()
     callbacks.consumeHeldCommand = [this] {
         m_InputHandler->consumeHeldCommand();
     };
+    callbacks.hostKnown = [this](bool macHost) {
+        m_InputHandler->setMacHost(macHost);
+    };
 
     m_Clipboard = new ClipboardSession(m_Computer, options, callbacks);
 

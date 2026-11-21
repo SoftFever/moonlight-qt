@@ -61,6 +61,7 @@ namespace Clipboard
 
         // Channel, from HELLO_REPLY
         bool open = false;
+        QString hostOs;
         bool hostToClient = false;
         bool clientToHost = false;
         bool files = false;
