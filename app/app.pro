@@ -63,11 +63,11 @@ macx:!disable-prebuilts {
 
 unix:if(!macx|disable-prebuilts) {
     CONFIG += link_pkgconfig
-    PKGCONFIG += openssl sdl2 SDL2_ttf
+    PKGCONFIG += sdl2 SDL2_ttf expat
 
-    # We have our own optimized libopus.a for Steam Link
+    # We have our own optimized libopus.a and static OpenSSL for Steam Link
     if(!config_SL|disable-prebuilts) {
-        PKGCONFIG += opus
+        PKGCONFIG += openssl opus
     }
 
     !disable-ffmpeg {
@@ -149,7 +149,7 @@ unix:if(!macx|disable-prebuilts) {
     }
 }
 win32 {
-    LIBS += -llibssl -llibcrypto -lSDL2 -lSDL2_ttf -lavcodec -lavutil -lswscale -lopus -ldxgi -ld3d11 -llibplacebo
+    LIBS += -llibssl -llibcrypto -llibexpat -lSDL2 -lSDL2_ttf -lavcodec -lavutil -lswscale -lopus -ldxgi -ld3d11 -llibplacebo
     CONFIG += ffmpeg libplacebo
 }
 win32:!winrt {
@@ -157,7 +157,7 @@ win32:!winrt {
 }
 macx {
     !disable-prebuilts {
-        LIBS += -lssl.3 -lcrypto.3 -lavcodec.63 -lavutil.61 -lswscale.10 -lopus.0 -lSDL2 -lSDL2_ttf -lplacebo
+        LIBS += -lssl.3 -lcrypto.3 -lexpat -lavcodec.63 -lavutil.61 -lswscale.10 -lopus.0 -lSDL2 -lSDL2_ttf -lplacebo
         CONFIG += discord-rpc libplacebo
     }
 
@@ -416,7 +416,11 @@ config_SL {
     message(Steam Link build configuration selected)
 
     !disable-prebuilts {
-        # Link against our NEON-optimized libopus build
+        !exists($$PWD/../libs/steamlink) {
+            error("Missing dependencies. Please run 'python3 setup-deps.py' to fetch prebuilt libraries.")
+        }
+
+        # Link against our NEON-optimized libopus and static OpenSSL builds
         LIBS += -L$$PWD/../libs/steamlink/lib
         INCLUDEPATH += $$PWD/../libs/steamlink/include
         LIBS += -lopus -larmasm -lNE10
@@ -538,6 +542,15 @@ QML_DESIGNER_IMPORT_PATH =
 win32:CONFIG(release, debug|release): LIBS += -L$$OUT_PWD/../moonlight-common-c/release/ -lmoonlight-common-c
 else:win32:CONFIG(debug, debug|release): LIBS += -L$$OUT_PWD/../moonlight-common-c/debug/ -lmoonlight-common-c
 else:unix: LIBS += -L$$OUT_PWD/../moonlight-common-c/ -lmoonlight-common-c
+
+config_SL:!disable-prebuilts {
+    # Link our static OpenSSL after moonlight-common-c so GNU ld resolves
+    # OpenSSL symbols referenced by libmoonlight-common-c.a. Pass explicit
+    # archive paths so the linker cannot pick up the SDK's libssl.so/libcrypto.so,
+    # and hide their symbols so they don't collide with QtNetwork's OpenSSL.
+    LIBS += $$PWD/../libs/steamlink/lib/libssl.a $$PWD/../libs/steamlink/lib/libcrypto.a
+    QMAKE_LFLAGS += -Wl,--exclude-libs,libssl.a:libcrypto.a
+}
 
 INCLUDEPATH += $$PWD/../moonlight-common-c/moonlight-common-c/src
 DEPENDPATH += $$PWD/../moonlight-common-c/moonlight-common-c/src

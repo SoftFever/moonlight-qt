@@ -6,11 +6,10 @@
 #include "utils.h"
 
 #include <QtGlobal>
-#include <QDir>
-#include <QGuiApplication>
 
 SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, int streamHeight)
-    : m_MultiController(prefs.multiController),
+    : m_Window(nullptr),
+      m_MultiController(prefs.multiController),
       m_GamepadMouse(prefs.gamepadMouse),
       m_SwapMouseButtons(prefs.swapMouseButtons),
       m_ReverseScrollDirection(prefs.reverseScrollDirection),
@@ -399,9 +398,17 @@ void SdlInputHandler::setCaptureActive(bool active)
                 motionEvent.y = mouseY;
                 handleMouseMotionEvent(&motionEvent);
             }
+            else {
+                // Keep the cursor visible when outside the video region
+                m_MouseWasInVideoRegion = false;
+                SDL_ShowCursor(SDL_ENABLE);
+            }
         }
     }
     else {
+        releasePendingMouseCapture();
+        m_MouseWasInVideoRegion = false;
+
         if (m_FakeMouseCaptureActive) {
             // Display the cursor again
             SDL_ShowCursor(SDL_ENABLE);

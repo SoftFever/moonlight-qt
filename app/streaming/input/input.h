@@ -6,6 +6,9 @@
 
 #include "SDL_compat.h"
 
+#include <QSet>
+#include <QStringList>
+
 struct GamepadState {
     SDL_GameController* controller;
     SDL_JoystickID jsId;
@@ -19,16 +22,17 @@ struct GamepadState {
 
     SDL_TimerID mouseEmulationTimer;
     uint32_t lastStartDownTime;
+    uint32_t emulatedMouseButtons;
 
     bool clickpadButtonEmulationEnabled;
     bool emulatedClickpadButtonDown;
 
 #if SDL_VERSION_ATLEAST(2, 0, 14)
-    uint8_t gyroReportPeriodMs;
+    uint16_t gyroReportPeriodMs;
     float lastGyroEventData[SDL_arraysize(SDL_ControllerSensorEvent::data)];
     uint32_t lastGyroEventTime;
 
-    uint8_t accelReportPeriodMs;
+    uint16_t accelReportPeriodMs;
     float lastAccelEventData[SDL_arraysize(SDL_ControllerSensorEvent::data)];
     uint32_t lastAccelEventTime;
 #endif
@@ -82,6 +86,8 @@ struct DualSenseOutputReport{
 #define GAMEPAD_HAPTIC_SIMPLE_HIFREQ_MOTOR_WEIGHT 0.33
 #define GAMEPAD_HAPTIC_SIMPLE_LOWFREQ_MOTOR_WEIGHT 0.8
 
+#define SDL_CODE_MOUSE_EMULATION_TICK 200
+
 class SdlInputHandler : private ShortcutMapper::Sink
 {
 public:
@@ -131,9 +137,13 @@ public:
 
     void handleTouchFingerEvent(SDL_TouchFingerEvent* event);
 
+    void handleMouseEmulationTick(int slot);
+
     int getAttachedGamepadMask();
 
     void raiseAllKeys();
+
+    void releaseAllEmulatedMouseButtons();
 
     bool isShortcutMappingEnabled() const;
 
@@ -195,6 +205,8 @@ private:
     void disableTouchFeedback();
 
     void handleRelativeFingerEvent(SDL_TouchFingerEvent* event);
+
+    void releasePendingMouseCapture();
 
     void performSpecialKeyCombo(KeyCombo combo);
 

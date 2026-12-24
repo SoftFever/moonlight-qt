@@ -11,6 +11,9 @@
 #include <libplacebo/vulkan.h>
 
 #ifdef Q_OS_DARWIN
+#include <memory>
+#include <vector>
+
 class MetalVulkanTextureFactory {
 public:
     MetalVulkanTextureFactory(pl_vulkan vulkan);
@@ -20,8 +23,11 @@ public:
     void unmapVideoToolboxFromPlacebo(pl_frame* mappedFrame);
 
 private:
+    void releaseCompletedTextures();
+
     pl_vulkan m_Vulkan;
     /* CVMetalTextureCacheRef */ void* m_TextureCache = nullptr;
+    std::vector<pl_tex> m_PendingTextures;
 };
 
 // Work around direct-to-display mode sometimes (but not always!) blocking us

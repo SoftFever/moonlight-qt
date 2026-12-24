@@ -73,6 +73,9 @@ extern "C" {
 
 #include <Limelight.h>
 
+#include <QString>
+
+#include <inttypes.h>
 #include <map>
 #include <unordered_set>
 
@@ -825,6 +828,12 @@ bool DrmRenderer::initialize(PDECODER_PARAMETERS params)
     for (uint32_t i = 0; i < planeRes->count_planes && overlayIndex < Overlay::OverlayMax && m_PropSetter.isAtomic(); i++) {
         drmModePlane* plane = drmModeGetPlane(m_DrmFd, planeRes->planes[i]);
         if (plane != nullptr) {
+            // Don't select the video plane as an overlay plane
+            if (plane->plane_id == m_VideoPlane.objectId()) {
+                drmModeFreePlane(plane);
+                continue;
+            }
+
             // If the plane can't be used on our CRTC, don't consider it further
             if (!(plane->possible_crtcs & (1 << crtcIndex))) {
                 drmModeFreePlane(plane);
@@ -899,9 +908,10 @@ bool DrmRenderer::initialize(PDECODER_PARAMETERS params)
 
             // Allocate this overlay plane to the next unused overlay slot
             SDL_assert(!m_OverlayPlanes[overlayIndex].isValid());
-            m_OverlayPlanes[overlayIndex++].load(m_DrmFd, plane->plane_id, DRM_MODE_OBJECT_PLANE);
+            m_OverlayPlanes[overlayIndex].load(m_DrmFd, plane->plane_id, DRM_MODE_OBJECT_PLANE);
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Selected plane %u for overlay %d",
                         plane->plane_id, overlayIndex);
+            overlayIndex++;
             m_UnusedActivePlanes.erase(plane->plane_id);
             drmModeFreePlane(plane);
         }
@@ -1307,7 +1317,7 @@ bool DrmRenderer::mapDumbBuffer(uint32_t handle, size_t size, void** mapping)
 #else
     *mapping = mmap(nullptr, size, PROT_WRITE, MAP_SHARED, m_DrmFd, mapBuf.offset);
 #endif
-    if (mapping == MAP_FAILED) {
+    if (*mapping == MAP_FAILED) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "mmap() failed for dumb buffer: %d",
                      errno);
@@ -1486,7 +1496,7 @@ void DrmRenderer::blitOverlayToCompositionSurface(Overlay::OverlayType type, SDL
                     (y * m_OverlayCompositionSurface->pitch);
                 auto bpp = m_OverlayCompositionSurface->format->BytesPerPixel;
 
-                if (y < overlayRect->y || y > overlayRect->y + overlayRect->h) {
+                if (y < overlayRect->y || y >= overlayRect->y + overlayRect->h) {
                     // Clear the whole row if the overlay doesn't intersect this row
                     memset(dstPixelRow + (overlayUnionRect.x * bpp),
                            0,
@@ -1507,10 +1517,12 @@ void DrmRenderer::blitOverlayToCompositionSurface(Overlay::OverlayType type, SDL
                            overlayRect->w * bpp);
 
                     // Clear columns after the intersection
-                    SDL_assert(overlayUnionRect.w >= overlayRect->w);
+                    int trailingPixels = (overlayUnionRect.x + overlayUnionRect.w) -
+                                         (overlayRect->x + overlayRect->w);
+                    SDL_assert(trailingPixels >= 0);
                     memset(dstPixelRow + ((overlayRect->x + overlayRect->w) * bpp),
                            0,
-                           (overlayUnionRect.w - overlayRect->w) * bpp);
+                           trailingPixels * bpp);
                 }
             }
         }

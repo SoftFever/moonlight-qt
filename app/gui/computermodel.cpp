@@ -2,6 +2,7 @@
 #include "backend/streamprocessmanager.h"
 #include "settings/streamingpreferences.h"
 
+#include <QRunnable>
 #include <QThreadPool>
 
 ComputerModel::ComputerModel(QObject* object)
@@ -24,9 +25,9 @@ QVariant ComputerModel::data(const QModelIndex& index, int role) const
         return QVariant();
     }
 
-    Q_ASSERT(index.row() < m_Computers.count());
+    Q_ASSERT(index.row() >= 0 && index.row() < m_Computers.count());
 
-    NvComputer* computer = m_Computers[index.row()];
+    QSharedPointer<NvComputer> computer = m_Computers[index.row()];
     QReadLocker lock(&computer->lock);
 
     switch (role) {
@@ -44,8 +45,6 @@ QVariant ComputerModel::data(const QModelIndex& index, int role) const
         return computer->state == NvComputer::CS_UNKNOWN;
     case ServerSupportedRole:
         return computer->isSupportedServerVersion;
-    case UuidRole:
-        return computer->uuid;
     case DetailsRole: {
         QString state, pairState;
 
@@ -76,7 +75,7 @@ QVariant ComputerModel::data(const QModelIndex& index, int role) const
         return tr("Name: %1").arg(computer->name) + '\n' +
                tr("Status: %1").arg(state) + '\n' +
                tr("Active Address: %1").arg(computer->activeAddress.toString()) + '\n' +
-               tr("UUID: %1").arg(computer->uuid) + '\n' +
+               tr("UUID: %1").arg(computer->serverId.isEmpty() ? computer->uuid : computer->serverId) + '\n' +
                tr("Local Address: %1").arg(computer->localAddress.toString()) + '\n' +
                tr("Remote Address: %1").arg(computer->remoteAddress.toString()) + '\n' +
                tr("IPv6 Address: %1").arg(computer->ipv6Address.toString()) + '\n' +
@@ -86,6 +85,8 @@ QVariant ComputerModel::data(const QModelIndex& index, int role) const
                tr("Running Game ID: %1").arg(computer->state == NvComputer::CS_ONLINE ? QString::number(computer->currentGameId) : tr("Unknown")) + '\n' +
                tr("HTTPS Port: %1").arg(computer->state == NvComputer::CS_ONLINE ? QString::number(computer->activeHttpsPort) : tr("Unknown"));
     }
+    case UuidRole:
+        return computer->uuid;
     default:
         return QVariant();
     }
@@ -121,9 +122,9 @@ QHash<int, QByteArray> ComputerModel::roleNames() const
 
 Session* ComputerModel::createSessionForCurrentGame(int computerIndex)
 {
-    Q_ASSERT(computerIndex < m_Computers.count());
+    Q_ASSERT(computerIndex >= 0 && computerIndex < m_Computers.count());
 
-    NvComputer* computer = m_Computers[computerIndex];
+    QSharedPointer<NvComputer> computer = m_Computers[computerIndex];
 
     // We must currently be streaming a game to use this function
     Q_ASSERT(computer->currentGameId != 0);
@@ -139,35 +140,34 @@ Session* ComputerModel::createSessionForCurrentGame(int computerIndex)
     return nullptr;
 }
 
-void ComputerModel::deleteComputer(int computerIndex)
+void ComputerModel::deleteComputer(QString uuid)
 {
-    Q_ASSERT(computerIndex < m_Computers.count());
+    for (int i = 0; i < m_Computers.count(); i++) {
+        if (m_Computers[i]->uuid == uuid) {
+            beginRemoveRows(QModelIndex(), i, i);
 
-    beginRemoveRows(QModelIndex(), computerIndex, computerIndex);
+            if (uuid == m_PairingComputerUuid) {
+                m_PairingComputerUuid.clear();
+            }
 
-    // Read the UUID before deleteHost(), which deletes the computer on another thread
-    QString uuid;
-    {
-        QReadLocker lock(&m_Computers[computerIndex]->lock);
-        uuid = m_Computers[computerIndex]->uuid;
+            m_ComputerManager->deleteHost(m_Computers[i]);
+
+            StreamingPreferences::removeHostOverrides(uuid);
+
+            // Remove the item from our model
+            m_Computers.removeAt(i);
+
+            endRemoveRows();
+            break;
+        }
     }
-
-    // m_Computer[computerIndex] will be deleted by this call
-    m_ComputerManager->deleteHost(m_Computers[computerIndex]);
-
-    StreamingPreferences::removeHostOverrides(uuid);
-
-    // Remove the now invalid item
-    m_Computers.removeAt(computerIndex);
-
-    endRemoveRows();
 }
 
 bool ComputerModel::showOpenStream(int computerIndex)
 {
     Q_ASSERT(computerIndex < m_Computers.count());
 
-    NvComputer* computer = m_Computers[computerIndex];
+    QSharedPointer<NvComputer> computer = m_Computers[computerIndex];
     QString uuid, name;
     {
         QReadLocker lock(&computer->lock);
@@ -182,7 +182,7 @@ bool ComputerModel::streamDefaultApp(int computerIndex)
 {
     Q_ASSERT(computerIndex < m_Computers.count());
 
-    NvComputer* computer = m_Computers[computerIndex];
+    QSharedPointer<NvComputer> computer = m_Computers[computerIndex];
     QString uuid, name, appName;
     bool nameIsUnique;
     {
@@ -208,7 +208,7 @@ bool ComputerModel::streamDefaultApp(int computerIndex)
 class DeferredWakeHostTask : public QRunnable
 {
 public:
-    DeferredWakeHostTask(NvComputer* computer)
+    DeferredWakeHostTask(QSharedPointer<NvComputer> computer)
         : m_Computer(computer) {}
 
     void run()
@@ -217,22 +217,25 @@ public:
     }
 
 private:
-    NvComputer* m_Computer;
+    QSharedPointer<NvComputer> m_Computer;
 };
 
 void ComputerModel::wakeComputer(int computerIndex)
 {
-    Q_ASSERT(computerIndex < m_Computers.count());
+    Q_ASSERT(computerIndex >= 0 && computerIndex < m_Computers.count());
 
     DeferredWakeHostTask* wakeTask = new DeferredWakeHostTask(m_Computers[computerIndex]);
     QThreadPool::globalInstance()->start(wakeTask);
 }
 
-void ComputerModel::renameComputer(int computerIndex, QString name)
+void ComputerModel::renameComputer(QString uuid, QString name)
 {
-    Q_ASSERT(computerIndex < m_Computers.count());
-
-    m_ComputerManager->renameHost(m_Computers[computerIndex], name);
+    for (int i = 0; i < m_Computers.count(); i++) {
+        if (m_Computers[i]->uuid == uuid) {
+            m_ComputerManager->renameHost(m_Computers[i], name);
+            break;
+        }
+    }
 }
 
 QString ComputerModel::generatePinString()
@@ -271,19 +274,25 @@ void ComputerModel::testConnectionForComputer(int)
 
 void ComputerModel::pairComputer(int computerIndex, QString pin)
 {
-    Q_ASSERT(computerIndex < m_Computers.count());
+    Q_ASSERT(computerIndex >= 0 && computerIndex < m_Computers.count());
 
+    m_PairingComputerUuid = m_Computers[computerIndex]->uuid;
     m_ComputerManager->pairHost(m_Computers[computerIndex], pin);
 }
 
-void ComputerModel::handlePairingCompleted(NvComputer*, QString error)
+void ComputerModel::handlePairingCompleted(QSharedPointer<NvComputer> computer, QString error)
 {
+    if (computer->uuid != m_PairingComputerUuid) {
+        return;
+    }
+
+    m_PairingComputerUuid.clear();
     emit pairingCompleted(error.isEmpty() ? QVariant() : error);
 }
 
-void ComputerModel::handleComputerStateChanged(NvComputer* computer)
+void ComputerModel::handleComputerStateChanged(QSharedPointer<NvComputer> computer)
 {
-    QVector<NvComputer*> newComputerList = m_ComputerManager->getComputers();
+    QVector<QSharedPointer<NvComputer>> newComputerList = m_ComputerManager->getComputers();
 
     // Reset the model if the structural layout of the list has changed
     if (m_Computers != newComputerList) {
@@ -294,7 +303,9 @@ void ComputerModel::handleComputerStateChanged(NvComputer* computer)
     else {
         // Let the view know that this specific computer changed
         int index = m_Computers.indexOf(computer);
-        emit dataChanged(createIndex(index, 0), createIndex(index, 0));
+        if (index >= 0) {
+            emit dataChanged(createIndex(index, 0), createIndex(index, 0));
+        }
     }
 }
 

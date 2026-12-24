@@ -132,9 +132,6 @@ bool VDPAURenderer::initialize(PDECODER_PARAMETERS params)
         return false;
     }
 
-    m_VideoWidth = params->width;
-    m_VideoHeight = params->height;
-
     char* displayName = nullptr;
 #ifdef HAS_X11
     SDL_assert(info.subsystem == SDL_SYSWM_X11);
@@ -541,11 +538,12 @@ void VDPAURenderer::renderFrame(AVFrame* frame)
     // We need to create the mixer on the fly, because we don't know the dimensions
     // of our video surfaces in advance of decoding. We also need to recreate it when
     // the frame format or size changes.
-    if (hasFrameFormatChanged(frame)) {
-        if (m_VideoMixer != 0) {
-            m_VdpVideoMixerDestroy(m_VideoMixer);
-        }
+    if (hasFrameFormatChanged(frame) && m_VideoMixer != 0) {
+        m_VdpVideoMixerDestroy(m_VideoMixer);
+        m_VideoMixer = 0;
+    }
 
+    if (m_VideoMixer == 0) {
         VdpChromaType videoSurfaceChroma;
         uint32_t videoSurfaceWidth, videoSurfaceHeight;
         status = m_VdpVideoSurfaceGetParameters(videoSurface, &videoSurfaceChroma,
@@ -580,6 +578,7 @@ void VDPAURenderer::renderFrame(AVFrame* frame)
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "VdpVideoMixerCreate() failed: %s",
                          m_VdpGetErrorString(status));
+            m_VideoMixer = 0;
             return;
         }
     }
@@ -594,8 +593,8 @@ void VDPAURenderer::renderFrame(AVFrame* frame)
 
     SDL_Rect src, dst;
     src.x = src.y = 0;
-    src.w = m_VideoWidth;
-    src.h = m_VideoHeight;
+    src.w = frame->width;
+    src.h = frame->height;
     dst.x = dst.y = 0;
     dst.w = m_DisplayWidth;
     dst.h = m_DisplayHeight;
@@ -608,8 +607,8 @@ void VDPAURenderer::renderFrame(AVFrame* frame)
     outputRect.y1 = dst.y + dst.h;
 
     sourceRect.x0 = sourceRect.y0 = 0;
-    sourceRect.x1 = m_VideoWidth;
-    sourceRect.y1 = m_VideoHeight;
+    sourceRect.x1 = frame->width;
+    sourceRect.y1 = frame->height;
 
     // Render the next frame into the output surface
     status = m_VdpVideoMixerRender(m_VideoMixer,

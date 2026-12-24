@@ -38,11 +38,19 @@ MetalVulkanTextureFactory::MetalVulkanTextureFactory(pl_vulkan vulkan) :
         return;
     }
 
-    CFStringRef keys[1] = { kCVMetalTextureUsage };
-    NSUInteger values[1] = { MTLTextureUsageShaderRead };
-    auto cacheAttributes = CFDictionaryCreate(kCFAllocatorDefault, (const void**)keys, (const void**)values, 1, nullptr, nullptr);
-    int err = CVMetalTextureCacheCreate(kCFAllocatorDefault, cacheAttributes, device, nullptr, (CVMetalTextureCacheRef*)&m_TextureCache);
-    CFRelease(cacheAttributes);
+    // Create the Metal texture cache for our CVPixelBuffers
+    NSDictionary *textureAttributes = @{
+        // NB: kCVMetalTextureUsage is documented as if it's a key used in the
+        // cacheAttributes dictionary, but it is actually for textureAttributes
+        // (as confirmed by Metal Validation failures for incorrect usages).
+        (__bridge NSString *)kCVMetalTextureUsage: @(MTLTextureUsageShaderRead)
+    };
+
+    int err = CVMetalTextureCacheCreate(kCFAllocatorDefault,
+                                        nullptr,
+                                        device,
+                                        (__bridge CFDictionaryRef)textureAttributes,
+                                        (CVMetalTextureCacheRef*)&m_TextureCache);
 
     if (err != kCVReturnSuccess) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
@@ -53,8 +61,34 @@ MetalVulkanTextureFactory::MetalVulkanTextureFactory(pl_vulkan vulkan) :
 
 MetalVulkanTextureFactory::~MetalVulkanTextureFactory()
 {
+    if (!m_PendingTextures.empty()) {
+        // Wait for in-flight GPU work to finish before releasing CVMetalTextureRefs
+        pl_gpu_finish(m_Vulkan->gpu);
+        for (pl_tex& tex : m_PendingTextures) {
+            auto cvTexture = (CVMetalTextureRef)tex->params.user_data;
+            pl_tex_destroy(m_Vulkan->gpu, &tex);
+            CFRelease(cvTexture);
+        }
+        m_PendingTextures.clear();
+    }
+
     if (m_TextureCache) {
         CFRelease((CVMetalTextureCacheRef)m_TextureCache);
+    }
+}
+
+void MetalVulkanTextureFactory::releaseCompletedTextures()
+{
+    for (auto it = m_PendingTextures.begin(); it != m_PendingTextures.end(); ) {
+        if (!pl_tex_poll(m_Vulkan->gpu, *it, 0)) {
+            auto cvTexture = (CVMetalTextureRef)(*it)->params.user_data;
+            pl_tex_destroy(m_Vulkan->gpu, &(*it));
+            CFRelease(cvTexture);
+            it = m_PendingTextures.erase(it);
+        }
+        else {
+            ++it;
+        }
     }
 }
 
@@ -67,6 +101,8 @@ bool MetalVulkanTextureFactory::mapVideoToolboxToPlacebo(const AVFrame *frame, p
                      "Unable to map VT frames without Metal texture cache");
         return false;
     }
+
+    releaseCompletedTextures();
 
     CVPixelBufferRef pixBuf = (CVPixelBufferRef)(frame->data[3]);
     size_t planes = CVPixelBufferGetPlaneCount(pixBuf);
@@ -152,8 +188,13 @@ bool MetalVulkanTextureFactory::mapVideoToolboxToPlacebo(const AVFrame *frame, p
 void MetalVulkanTextureFactory::unmapVideoToolboxFromPlacebo(pl_frame* mappedFrame)
 {
     for (int i = 0; i < mappedFrame->num_planes; i++) {
-        auto cvTexture = (CVMetalTextureRef)mappedFrame->planes[i].texture->params.user_data;
-        pl_tex_destroy(m_Vulkan->gpu, &mappedFrame->planes[i].texture);
-        CFRelease(cvTexture);
+        if (mappedFrame->planes[i].texture) {
+            m_PendingTextures.push_back(mappedFrame->planes[i].texture);
+            mappedFrame->planes[i].texture = nullptr;
+        }
     }
+    mappedFrame->num_planes = 0;
+
+    // Defer releasing CVMetalTextureRefs until the GPU is no longer referencing them
+    releaseCompletedTextures();
 }

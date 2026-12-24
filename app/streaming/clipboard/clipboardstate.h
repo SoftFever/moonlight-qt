@@ -8,7 +8,7 @@
 #include <atomic>
 
 // SDL user event code the clipboard threads use to wake the stream's event loop
-#define SDL_CODE_CLIPBOARD 200
+#define SDL_CODE_CLIPBOARD 300
 
 namespace Clipboard
 {
