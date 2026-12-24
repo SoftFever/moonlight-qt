@@ -29,10 +29,16 @@
 #define SER_MANUALPORT "manualport"
 #define SER_IPV6ADDR "ipv6address"
 #define SER_IPV6PORT "ipv6port"
+#define SER_ANNOUNCEDADDRS "announcedaddresses"
+#define SER_ANNOUNCEDADDR "address"
+#define SER_ANNOUNCEDPORT "port"
 #define SER_APPLIST "apps"
 #define SER_SRVCERT "srvcert"
 #define SER_CUSTOMNAME "customname"
 #define SER_NVIDIASOFTWARE "nvidiasw"
+
+// Addresses the PC no longer uses slow down polling while it is offline, so only a few are kept
+#define MAX_ANNOUNCED_ADDRESSES 4
 
 NvComputer::NvComputer(QSettings& settings)
 {
@@ -54,6 +60,14 @@ NvComputer::NvComputer(QSettings& settings)
                                     settings.value(SER_MANUALPORT, QVariant(DEFAULT_HTTP_PORT)).toUInt());
     this->serverCert = this->isCaTrustedIdentity() ? QSslCertificate() : QSslCertificate(settings.value(SER_SRVCERT).toByteArray());
     this->isNvidiaServerSoftware = settings.value(SER_NVIDIASOFTWARE).toBool();
+
+    int announcedCount = settings.beginReadArray(SER_ANNOUNCEDADDRS);
+    for (int i = 0; i < announcedCount; i++) {
+        settings.setArrayIndex(i);
+        this->announcedAddresses.append(NvAddress(settings.value(SER_ANNOUNCEDADDR).toString(),
+                                                  settings.value(SER_ANNOUNCEDPORT, QVariant(DEFAULT_HTTP_PORT)).toUInt()));
+    }
+    settings.endArray();
 
     int appCount = settings.beginReadArray(SER_APPLIST);
     this->appList.reserve(appCount);
@@ -108,6 +122,15 @@ void NvComputer::serialize(QSettings& settings, bool serializeApps) const
     settings.setValue(SER_SRVCERT, serverCert.toPem());
     settings.setValue(SER_NVIDIASOFTWARE, isNvidiaServerSoftware);
 
+    settings.remove(SER_ANNOUNCEDADDRS);
+    settings.beginWriteArray(SER_ANNOUNCEDADDRS);
+    for (int i = 0; i < announcedAddresses.count(); i++) {
+        settings.setArrayIndex(i);
+        settings.setValue(SER_ANNOUNCEDADDR, announcedAddresses.at(i).address());
+        settings.setValue(SER_ANNOUNCEDPORT, announcedAddresses.at(i).port());
+    }
+    settings.endArray();
+
     // Avoid deleting an existing applist if we couldn't get one
     if (!appList.isEmpty() && serializeApps) {
         settings.remove(SER_APPLIST);
@@ -131,6 +154,7 @@ bool NvComputer::isEqualSerialized(const NvComputer &that) const
            this->remoteAddress == that.remoteAddress &&
            this->ipv6Address == that.ipv6Address &&
            this->manualAddress == that.manualAddress &&
+           this->announcedAddresses == that.announcedAddresses &&
            this->serverCert == that.serverCert &&
            this->isNvidiaServerSoftware == that.isNvidiaServerSoftware &&
            this->appList == that.appList;
@@ -594,11 +618,13 @@ QVector<NvAddress> NvComputer::uniqueAddresses() const
     if (isCaTrustedIdentity()) {
         uniqueAddressList.append(manualAddress);
         uniqueAddressList.append(localAddress);
+        uniqueAddressList.append(announcedAddresses);
         uniqueAddressList.append(remoteAddress);
         uniqueAddressList.append(ipv6Address);
     }
     else {
         uniqueAddressList.append(localAddress);
+        uniqueAddressList.append(announcedAddresses);
         uniqueAddressList.append(remoteAddress);
         uniqueAddressList.append(ipv6Address);
         uniqueAddressList.append(manualAddress);
@@ -667,6 +693,25 @@ bool NvComputer::update(const NvComputer& that)
     ASSIGN_IF_CHANGED_AND_NONNULL(remoteAddress);
     ASSIGN_IF_CHANGED_AND_NONNULL(ipv6Address);
     ASSIGN_IF_CHANGED_AND_NONNULL(manualAddress);
+
+    // An announcement may be heard over only some of the PC's networks, so the addresses it
+    // leaves out are kept too, behind the ones it names.
+    bool newlyAnnounced = false;
+    for (const NvAddress& address : that.announcedAddresses) {
+        newlyAnnounced |= !announcedAddresses.contains(address);
+    }
+    if (newlyAnnounced) {
+        QVector<NvAddress> addresses = that.announcedAddresses;
+        for (const NvAddress& address : std::as_const(announcedAddresses)) {
+            if (!addresses.contains(address)) {
+                addresses.append(address);
+            }
+        }
+        addresses.resize(qMin(addresses.count(), MAX_ANNOUNCED_ADDRESSES));
+        announcedAddresses = addresses;
+        changed = true;
+    }
+
     ASSIGN_IF_CHANGED(activeHttpsPort);
     ASSIGN_IF_CHANGED(externalPort);
     ASSIGN_IF_CHANGED(pairState);

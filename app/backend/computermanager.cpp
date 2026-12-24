@@ -792,6 +792,16 @@ void ComputerManager::handleMdnsServiceResolved(MdnsPendingComputer* computer,
     QHostAddress v6Global = getBestGlobalAddressV6(addresses);
     bool added = false;
 
+    // The host is reached at only one of its IPv4 addresses here, but all of them are
+    // remembered so that a stream can use the fastest
+    QVector<NvAddress> announcedAddresses;
+    for (const QHostAddress& address : std::as_const(addresses)) {
+        NvAddress announced(address, computer->port());
+        if (address.protocol() == QAbstractSocket::IPv4Protocol && !announcedAddresses.contains(announced)) {
+            announcedAddresses.append(announced);
+        }
+    }
+
     // Add the host using the IPv4 address
     for (const QHostAddress& address : std::as_const(addresses)) {
         if (address.protocol() == QAbstractSocket::IPv4Protocol) {
@@ -801,7 +811,8 @@ void ComputerManager::handleMdnsServiceResolved(MdnsPendingComputer* computer,
             // it's not currently reachable.
             addNewHost(NvAddress(address, computer->port()),
                        true, computer->hostname(),
-                       NvAddress(v6Global, computer->port()));
+                       NvAddress(v6Global, computer->port()),
+                       announcedAddresses);
             added = true;
             break;
         }
@@ -1180,12 +1191,14 @@ class PendingAddTask : public QObject, public QRunnable
     Q_OBJECT
 
 public:
-    PendingAddTask(ComputerManager* computerManager, QString name, NvAddress address, NvAddress mdnsIpv6Address, bool mdns)
+    PendingAddTask(ComputerManager* computerManager, QString name, NvAddress address, NvAddress mdnsIpv6Address, bool mdns,
+                   QVector<NvAddress> announcedAddresses)
         : m_ComputerManager(computerManager),
           m_Name(name),
           m_Address(address),
           m_MdnsIpv6Address(mdnsIpv6Address),
           m_Mdns(mdns),
+          m_AnnouncedAddresses(announcedAddresses),
           m_AboutToQuit(false)
     {
         connect(this, &PendingAddTask::computerAddCompleted,
@@ -1387,6 +1400,8 @@ private:
                 newComputer->localAddress = m_Address;
             }
 
+            newComputer->announcedAddresses = m_AnnouncedAddresses;
+
             // Get the WAN IP address using STUN if we're on mDNS over IPv4
             if (QHostAddress(newComputer->localAddress.address()).protocol() == QAbstractSocket::IPv4Protocol) {
                 quint32 addr;
@@ -1540,14 +1555,16 @@ private:
     NvAddress m_Address;
     NvAddress m_MdnsIpv6Address;
     bool m_Mdns;
+    QVector<NvAddress> m_AnnouncedAddresses;
     bool m_AboutToQuit;
 };
 
-void ComputerManager::addNewHost(NvAddress address, bool mdns, QString name, NvAddress mdnsIpv6Address)
+void ComputerManager::addNewHost(NvAddress address, bool mdns, QString name, NvAddress mdnsIpv6Address,
+                                 QVector<NvAddress> announcedAddresses)
 {
     // Punt to a worker thread to avoid stalling the
     // UI while waiting for serverinfo query to complete
-    PendingAddTask* addTask = new PendingAddTask(this, name, address, mdnsIpv6Address, mdns);
+    PendingAddTask* addTask = new PendingAddTask(this, name, address, mdnsIpv6Address, mdns, announcedAddresses);
     QThreadPool::globalInstance()->start(addTask);
 }
 

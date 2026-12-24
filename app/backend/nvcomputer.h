@@ -134,6 +134,9 @@ public:
     NvAddress remoteAddress;
     NvAddress ipv6Address;
     NvAddress manualAddress;
+    // Every IPv4 address the PC announces over mDNS, such as one for each network it is on.
+    // localAddress holds only the one it was last reached at.
+    QVector<NvAddress> announcedAddresses;
     QByteArray macAddress;
     QString name;
     bool hasCustomName;

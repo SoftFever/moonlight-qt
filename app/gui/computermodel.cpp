@@ -72,11 +72,19 @@ QVariant ComputerModel::data(const QModelIndex& index, int role) const
             break;
         }
 
+        // A PC that is on several networks has a local address on each
+        QStringList localAddresses(computer->localAddress.toString());
+        for (const NvAddress& address : std::as_const(computer->announcedAddresses)) {
+            if (!localAddresses.contains(address.toString())) {
+                localAddresses.append(address.toString());
+            }
+        }
+
         return tr("Name: %1").arg(computer->name) + '\n' +
                tr("Status: %1").arg(state) + '\n' +
                tr("Active Address: %1").arg(computer->activeAddress.toString()) + '\n' +
                tr("UUID: %1").arg(computer->serverId.isEmpty() ? computer->uuid : computer->serverId) + '\n' +
-               tr("Local Address: %1").arg(computer->localAddress.toString()) + '\n' +
+               tr("Local Address: %1").arg(localAddresses.join(", ")) + '\n' +
                tr("Remote Address: %1").arg(computer->remoteAddress.toString()) + '\n' +
                tr("IPv6 Address: %1").arg(computer->ipv6Address.toString()) + '\n' +
                tr("Manual Address: %1").arg(computer->manualAddress.toString()) + '\n' +

@@ -233,7 +233,9 @@ public:
 
     Q_INVOKABLE void addNewHostManually(QString address);
 
-    void addNewHost(NvAddress address, bool mdns, QString name = QString(), NvAddress mdnsIpv6Address = NvAddress());
+    // announcedAddresses is every IPv4 address in the mDNS announcement, including address itself
+    void addNewHost(NvAddress address, bool mdns, QString name = QString(), NvAddress mdnsIpv6Address = NvAddress(),
+                    QVector<NvAddress> announcedAddresses = {});
 
     QString generatePinString();
 
