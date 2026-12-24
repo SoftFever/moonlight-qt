@@ -1007,9 +1007,11 @@ IFFmpegRenderer* FFmpegVideoDecoder::createHwAccelRenderer(const AVCodecHWConfig
 #endif
 #ifdef Q_OS_DARWIN
         case AV_HWDEVICE_TYPE_VIDEOTOOLBOX:
-            // Prefer the libplacebo (on MoltenVK) renderer unless explicitly opted out
+            // The libplacebo (on MoltenVK) renderer is only used when selected. Each time its
+            // full-screen stream leaves the screen, WindowServer leaks three buffers of the
+            // display's size, which stay allocated even after Moonlight exits.
 #ifdef HAVE_LIBPLACEBO_VULKAN
-            if (params->renderer == StreamingPreferences::RS_AUTO || params->renderer == StreamingPreferences::RS_VULKAN) {
+            if (params->renderer == StreamingPreferences::RS_VULKAN) {
                 return new PlVkRenderer(hwDecodeCfg->device_type);
             }
 #endif
@@ -1017,7 +1019,7 @@ IFFmpegRenderer* FFmpegVideoDecoder::createHwAccelRenderer(const AVCodecHWConfig
                 return VTRendererFactory::createRenderer();
             }
             else {
-                // This covers both Metal explicitly selected and probe-only (since Metal is cheap to instantiate)
+                // This covers automatic, Metal explicitly selected and probe-only (since Metal is cheap to instantiate)
                 return VTMetalRendererFactory::createRenderer(true);
             }
 #endif
