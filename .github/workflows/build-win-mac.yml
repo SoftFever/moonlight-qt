@@ -22,7 +22,7 @@ jobs:
           - os: windows-2025
             qt_version: 6.12.1
           # macOS
-          - os: macos-26
+          - os: macos-15
             qt_version: 6.11.3
 
     runs-on: ${{ matrix.os }}
@@ -105,6 +105,18 @@ jobs:
         with:
           name: Moonlight-${{ runner.os }}-arm64-${{ env.CI_VERSION }}
           path: build/deploy-arm64-release/*
+          if-no-files-found: error
+
+      - name: Upload Packages (Windows)
+        uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          name: Moonlight-${{ runner.os }}-Packages-${{ env.CI_VERSION }}
+          path: |
+            build/installer-release/MoonlightSetup-*.exe
+            build/installer-*-release/MoonlightPortable-*.zip
+            build/symbols-*-release/MoonlightDebuggingSymbols-*.zip
+          compression-level: 0
           if-no-files-found: error
 
       - name: Upload Binaries (macOS)

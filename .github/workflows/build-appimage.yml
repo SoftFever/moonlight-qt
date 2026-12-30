@@ -14,7 +14,15 @@ jobs:
   build:
     env:
       CI_VERSION: ${{ inputs.ci_version }}
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-22.04
+          - arch: aarch64
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout Repository
@@ -25,18 +33,67 @@ jobs:
 
       - name: Setup environment
         run: |
-          wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo apt-key add -
-          sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-1.4.313-jammy.list https://packages.lunarg.com/vulkan/1.4.313/lunarg-vulkan-1.4.313-jammy.list
           sudo apt update
           sudo apt install -y qt6-base-dev qt6-declarative-dev libqt6svg6-dev qml6-module-qtquick-controls qml6-module-qtquick-templates qml6-module-qtquick-layouts \
             qml6-module-qtqml-workerscript qml6-module-qtquick-window qml6-module-qtquick python3-pip nasm libgbm-dev libdrm-dev libfreetype-dev libasound2-dev \
             libdbus-1-dev libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libglu1-mesa-dev libibus-1.0-dev libpulse-dev libudev-dev libx11-dev libxcursor-dev \
             libxext-dev libxi-dev libxinerama-dev libxkbcommon-dev libxrandr-dev libxss-dev libxt-dev libxv-dev libxxf86vm-dev libxcb-dri3-dev libx11-xcb-dev \
-            libxfixes-dev libxtst-dev wayland-protocols libopus-dev libvdpau-dev libgl-dev libpipewire-0.3-dev liburing-dev libexpat1-dev vulkan-sdk cmake
+            libxfixes-dev libxtst-dev wayland-protocols libopus-dev libvdpau-dev libgl-dev libpipewire-0.3-dev liburing-dev libexpat1-dev cmake libfuse2 pkgconf
           sudo pip3 install meson
           mkdir -p dep_root/{bin,include,lib}
           echo "DEP_ROOT=$PWD/dep_root" >> "${GITHUB_ENV}"
           echo "$PWD/dep_root/bin" >> "${GITHUB_PATH}"
+
+      - name: Install Vulkan SDK (x86_64)
+        if: matrix.arch == 'x86_64'
+        run: |
+          wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo apt-key add -
+          sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-1.4.313-jammy.list https://packages.lunarg.com/vulkan/1.4.313/lunarg-vulkan-1.4.313-jammy.list
+          sudo apt update
+          sudo apt install -y vulkan-sdk
+
+      # LunarG packages the Vulkan SDK for x86_64 only, and the Vulkan headers of Ubuntu 22.04 are too old for FFmpeg.
+      # These are the parts of the SDK that the build needs, at the versions of the x86_64 packages.
+      - name: Checkout Vulkan-Headers (aarch64)
+        if: matrix.arch == 'aarch64'
+        uses: actions/checkout@v7
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: vulkan-sdk-1.4.313.0
+          path: deps/Vulkan-Headers
+
+      - name: Checkout Vulkan-Loader (aarch64)
+        if: matrix.arch == 'aarch64'
+        uses: actions/checkout@v7
+        with:
+          repository: KhronosGroup/Vulkan-Loader
+          ref: vulkan-sdk-1.4.313.0
+          path: deps/Vulkan-Loader
+
+      - name: Checkout shaderc (aarch64)
+        if: matrix.arch == 'aarch64'
+        uses: actions/checkout@v7
+        with:
+          repository: google/shaderc
+          ref: v2025.2
+          path: deps/shaderc
+
+      - name: Build Vulkan SDK (aarch64)
+        if: matrix.arch == 'aarch64'
+        working-directory: deps
+        run: |
+          cmake -S Vulkan-Headers -B Vulkan-Headers/build
+          sudo cmake --install Vulkan-Headers/build
+
+          cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_SYSCONFDIR=/etc -S Vulkan-Loader -B Vulkan-Loader/build
+          cmake --build Vulkan-Loader/build -j$(nproc)
+          sudo cmake --install Vulkan-Loader/build
+
+          shaderc/utils/git-sync-deps
+          cmake -DCMAKE_BUILD_TYPE=Release -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON -S shaderc -B shaderc/build
+          cmake --build shaderc/build -j$(nproc)
+          sudo cmake --install shaderc/build
+          sudo ldconfig
 
       - name: Checkout libusb
         uses: actions/checkout@v7
@@ -179,8 +236,8 @@ jobs:
       - name: Install linuxdeploy
         working-directory: dep_root/bin
         run: |
-          wget https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-          wget https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
+          wget https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${{ matrix.arch }}.AppImage
+          wget https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-${{ matrix.arch }}.AppImage
           chmod +x linuxdeploy*.AppImage
 
       - name: Build Binaries
@@ -191,7 +248,7 @@ jobs:
       - name: Upload Binaries
         uses: actions/upload-artifact@v7
         with:
-          name: Moonlight-LinuxAppImage-${{ env.CI_VERSION }}
-          path: build/installer-release/Moonlight-${{ env.CI_VERSION }}-x86_64.AppImage
+          name: Moonlight-LinuxAppImage-${{ matrix.arch }}-${{ env.CI_VERSION }}
+          path: build/installer-release/Moonlight-${{ env.CI_VERSION }}-${{ matrix.arch }}.AppImage
           compression-level: 0
           if-no-files-found: error

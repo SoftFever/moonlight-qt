@@ -1,0 +1,150 @@
+---
+# Builds the Windows, Linux and macOS packages and publishes them to one rolling "Nightly Build" release page.
+#
+# Despite the name there is no schedule: a build runs for each push to master. "Run workflow" on the Actions tab
+# publishes a build of any branch.
+#
+# Package names carry no version, so the download links of the page stay the same from one build to the next.
+
+name: Nightly
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+# Every run replaces the same page, so runs wait for each other instead of being cancelled halfway through publishing.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      app_version: ${{ steps.version.outputs.app_version }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Get version
+        id: version
+        run: |
+          # The commit time in UTC, such as 2026.1225.93000
+          IFS=. read -r year month_day time < <(TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y.%m%d.%H%M%S)
+          echo "version=${year}.$((10#${month_day})).$((10#${time}))" | tee -a "${GITHUB_OUTPUT}"
+          echo "app_version=$(cat app/version.txt)" | tee -a "${GITHUB_OUTPUT}"
+
+  build-appimage:
+    needs: setup
+    uses: ./.github/workflows/build-appimage.yml
+    with:
+      ci_version: ${{ needs.setup.outputs.version }}
+
+  build-windows-macos:
+    needs: setup
+    uses: ./.github/workflows/build-win-mac.yml
+    with:
+      ci_version: ${{ needs.setup.outputs.version }}
+
+  # Runs even if a build failed, so that one system does not hold back the others. "Re-run failed jobs" on such a run
+  # builds the missing packages and publishes the page again with all of them.
+  publish:
+    if: ${{ !cancelled() && needs.setup.result == 'success' }}
+    needs:
+      - setup
+      - build-appimage
+      - build-windows-macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # needed to move the tag and replace the release
+    env:
+      APP_VERSION: ${{ needs.setup.outputs.app_version }}
+      RELEASE_TAG: nightly
+      VERSION: ${{ needs.setup.outputs.version }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Download packages
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: Moonlight-{Windows-Packages,LinuxAppImage-*,macOS}-${{ env.VERSION }}
+          merge-multiple: true
+
+      - name: Name packages
+        run: |
+          add() {
+            if [[ -e "artifacts/$1" ]]; then
+              mv "artifacts/$1" "packages/$2"
+            else
+              echo "::warning::$2 was not built"
+            fi
+          }
+
+          mkdir packages
+          add "installer-release/MoonlightSetup-${VERSION}.exe" Moonlight-Windows-installer.exe
+          for arch in x64 arm64; do
+            add "installer-${arch}-release/MoonlightPortable-${arch}-${VERSION}.zip" "Moonlight-Windows-${arch}-portable.zip"
+            add "symbols-${arch}-release/MoonlightDebuggingSymbols-${arch}-${VERSION}.zip" "Moonlight-Windows-${arch}-debuginfo.zip"
+          done
+          for arch in x86_64 aarch64; do
+            add "Moonlight-${VERSION}-${arch}.AppImage" "Moonlight-Linux-${arch}.AppImage"
+          done
+          add "Moonlight-${VERSION}.dmg" Moonlight-macOS-arm64.dmg
+
+          # Without any package the job stops here, while the previous build is still published.
+          ls packages/*
+
+      - name: Write release notes
+        run: |
+          commit="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}"
+          cat > notes.md << EOF
+          The latest build of this Moonlight fork. This page is updated with each change, and its download links stay the same.
+
+          **Version:** ${VERSION} (Moonlight ${APP_VERSION})
+          **Commit:** [${GITHUB_SHA::8}](${commit})
+
+          | System | File |
+          | --- | --- |
+          | Windows, x64 | Moonlight-Windows-installer.exe, or Moonlight-Windows-x64-portable.zip to run it without installing |
+          | Windows, ARM64 | Moonlight-Windows-installer.exe, or Moonlight-Windows-arm64-portable.zip to run it without installing |
+          | Linux, x64 | Moonlight-Linux-x86_64.AppImage |
+          | Linux, ARM64 | Moonlight-Linux-aarch64.AppImage |
+          | macOS 13 or later, Apple Silicon | Moonlight-macOS-arm64.dmg |
+
+          A file that is missing below could not be built this time.
+
+          The packages are not signed with a developer certificate, so Windows SmartScreen may warn about them.
+          On macOS, put Moonlight.app in Applications and run \`xattr -cr /Applications/Moonlight.app\` before opening it.
+          EOF
+          cat notes.md >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Publish release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Re-running an older build must not replace a newer one.
+          if [[ "$(gh api "repos/${GH_REPO}/compare/${GITHUB_SHA}...${RELEASE_TAG}" --jq .status 2> /dev/null)" == ahead ]]; then
+            echo "::error::The page already holds a newer build"
+            exit 1
+          fi
+
+          git tag -f "${RELEASE_TAG}" "${GITHUB_SHA}"
+          git push -f origin "refs/tags/${RELEASE_TAG}"
+
+          # A release keeps its first publishing date when it is edited, so the page is created anew for each build.
+          if gh release view "${RELEASE_TAG}" > /dev/null 2>&1; then
+            gh release delete "${RELEASE_TAG}" --yes
+          fi
+          gh release create "${RELEASE_TAG}" packages/* \
+            --verify-tag \
+            --prerelease \
+            --title "Nightly Build ${VERSION}" \
+            --notes-file notes.md

@@ -5,7 +5,7 @@
 #
 # Builds for the host architecture into build/<type>/ and produces
 # build/<type>/app/Moonlight.app, runnable on this machine. Use
-# scripts/generate-dmg.sh for universal, distributable builds.
+# scripts/generate-dmg.sh for distributable builds, which are for Apple Silicon only.
 #
 # qmake is taken from $QMAKE, then PATH (qmake6, qmake), then the newest Qt
 # under ~/Qt. ccache is used automatically when it is on PATH. The project is

@@ -48,7 +48,7 @@ export LDFLAGS=-flto=thin
 
 echo Configuring the project
 pushd $BUILD_FOLDER
-qmake $SOURCE_ROOT/moonlight-qt.pro QMAKE_APPLE_DEVICE_ARCHS="x86_64 arm64" || fail "Qmake failed!"
+qmake $SOURCE_ROOT/moonlight-qt.pro QMAKE_APPLE_DEVICE_ARCHS=arm64 || fail "Qmake failed!"
 popd
 
 echo Compiling Moonlight in $BUILD_CONFIG configuration
@@ -71,23 +71,27 @@ macdeployqt $BUILD_FOLDER/app/Moonlight.app $EXTRA_ARGS -qmldir=$SOURCE_ROOT/app
 echo Removing dSYM files from app bundle
 find $BUILD_FOLDER/app/Moonlight.app/ -name '*.dSYM' | xargs rm -rf
 
+echo Signing app bundle
+# The File Provider extension only loads from a signed app, so a build without a release identity
+# is signed ad hoc. The hardened runtime is left out there, as it refuses ad hoc signed libraries.
 if [ "$SIGNING_IDENTITY" != "" ]; then
-  echo Signing app bundle
-  # From the inside out: every library and framework, then the File Provider extension with its
-  # sandbox entitlement, then the app. --deep would re-sign the extension without its entitlement.
-  APP=$BUILD_FOLDER/app/Moonlight.app
-  APPEX=$APP/Contents/PlugIns/MoonlightFileProvider.appex
-  find $APP/Contents -path $APPEX -prune -o -type f \( -name "*.dylib" -o -name "*.so" \) -print0 |
-    xargs -0 codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" || fail "Signing libraries failed!"
-  find $APP/Contents/Frameworks -maxdepth 1 -name "*.framework" -print0 |
-    xargs -0 codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" || fail "Signing frameworks failed!"
-  codesign --force --options runtime --timestamp --entitlements $SOURCE_ROOT/fileprovider/fileprovider.entitlements \
-    --sign "$SIGNING_IDENTITY" $APPEX || fail "Signing the File Provider extension failed!"
-  codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" $APP || fail "Signing failed!"
-
-  codesign --verify --strict --deep $APP || fail "The signed app does not verify!"
-  codesign -d --entitlements - $APPEX 2>/dev/null | grep -q com.apple.security.app-sandbox || fail "The File Provider extension has no sandbox entitlement!"
+  CODESIGN=(codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY")
+else
+  CODESIGN=(codesign --force --sign -)
 fi
+# From the inside out: every library and framework, then the File Provider extension with its
+# sandbox entitlement, then the app. --deep would re-sign the extension without its entitlement.
+APP=$BUILD_FOLDER/app/Moonlight.app
+APPEX=$APP/Contents/PlugIns/MoonlightFileProvider.appex
+find $APP/Contents -path $APPEX -prune -o -type f \( -name "*.dylib" -o -name "*.so" \) -print0 |
+  xargs -0 "${CODESIGN[@]}" || fail "Signing libraries failed!"
+find $APP/Contents/Frameworks -maxdepth 1 -name "*.framework" -print0 |
+  xargs -0 "${CODESIGN[@]}" || fail "Signing frameworks failed!"
+"${CODESIGN[@]}" --entitlements $SOURCE_ROOT/fileprovider/fileprovider.entitlements $APPEX || fail "Signing the File Provider extension failed!"
+"${CODESIGN[@]}" $APP || fail "Signing failed!"
+
+codesign --verify --strict --deep $APP || fail "The signed app does not verify!"
+codesign -d --entitlements - $APPEX 2>/dev/null | grep -q com.apple.security.app-sandbox || fail "The File Provider extension has no sandbox entitlement!"
 
 echo Creating DMG
 if [ "$SIGNING_IDENTITY" != "" ]; then

@@ -93,7 +93,7 @@ if [ -n "$SYSTEM_LIBVA" ]; then
   va_nodes() { LC_ALL=C readelf -V "$1" 2>/dev/null | grep -oE 'VA_API_[0-9]+\.[0-9]+\.[0-9]+' | sort -u; }
   NEEDED_NODES=$(for b in $DEPLOY_FOLDER/usr/bin/moonlight \
                           /usr/local/lib*/libav*.so* /usr/local/lib*/libsw*.so* \
-                          /usr/lib/x86_64-linux-gnu/libav*.so* /usr/lib/x86_64-linux-gnu/libsw*.so*; do
+                          /usr/lib/$(uname -m)-linux-gnu/libav*.so* /usr/lib/$(uname -m)-linux-gnu/libsw*.so*; do
                    [ -f "$b" ] && va_nodes "$b"; done | sort -u)
   PROBE_NODES=$(va_nodes $LIBVA_FALLBACK_DIR/libva-probe)
   [ -z "$(comm -13 <(echo "$PROBE_NODES") <(echo "$NEEDED_NODES"))" ] || \
